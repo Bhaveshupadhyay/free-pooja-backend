@@ -82,7 +82,8 @@ class SiteConfigService:
         return payee
 
     def _merge(self, row: SiteSettings) -> UpiPayee:
-        """Each column that is set and valid wins; anything else falls back to the default.
+        """Each column that is set and valid wins; anything else falls back to the default,
+        except the QR, which falls back only while the payee is the default one.
 
         The table's CHECK constraints already refuse bad values; this is a second guard.
         """
@@ -97,7 +98,9 @@ class SiteConfigService:
         if row.upi_payee_name is not None and row.upi_payee_name.strip():
             name = row.upi_payee_name.strip()
 
-        qr_payload = self._defaults.qr_payload
+        # The .env QR belongs to the .env payee: a different UPI ID set in the table doesn't
+        # inherit it (the site would otherwise keep opening the old payee's QR link).
+        qr_payload = self._defaults.qr_payload if address == self._defaults.payee_address else None
         if row.upi_qr_payload is not None:
             try:
                 qr_payload = check_upi_qr_payload(row.upi_qr_payload) or None
