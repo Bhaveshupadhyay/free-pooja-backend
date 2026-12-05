@@ -102,11 +102,13 @@ jobs:
     permissions:
       contents: read
       packages: read
-    # One deploy at a time, never cancelled half-way. A waiting deploy is replaced by a newer
-    # one (GitHub keeps one waiting run per group): the newer commit is what should be live.
+    # One deploy at a time, never cancelled half-way. Waiting deploys queue in arrival order
+    # (queue: max) instead of replacing each other, so a slow older run can't push out a
+    # newer one; "Skip if a newer commit is live" then drops runs that are already stale.
     concurrency:
       group: deploy-production
       cancel-in-progress: false
+      queue: max
     env:
       TARGET: ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}
       SSH_PORT: ${{ secrets.VPS_PORT || '22' }}

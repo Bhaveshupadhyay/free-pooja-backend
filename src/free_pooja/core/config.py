@@ -10,7 +10,7 @@ from functools import lru_cache
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 from typing import Annotated, Self
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import Field, PostgresDsn, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -171,6 +171,10 @@ class Settings(BaseSettings):
         if not value:
             return value
         parts = urlsplit(value.strip())
+        try:
+            _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
+        except ValueError:
+            raise ValueError(f"{value!r} has an invalid port") from None
         if (
             parts.scheme not in {"http", "https"}
             or not parts.hostname
@@ -186,7 +190,11 @@ class Settings(BaseSettings):
     @classmethod
     def _upi_payload(cls, value: str) -> str:
         value = value.strip()
-        if value and (not value.startswith("upi://pay?") or "pa=" not in value):
+        if not value:
+            return value
+        # Checked by parsing, but returned unchanged: the link may be signed.
+        payee = parse_qs(value.removeprefix("upi://pay?")).get("pa", [""])[0].strip()
+        if not value.startswith("upi://pay?") or not payee:
             raise ValueError("UPI_QR_PAYLOAD must be the upi://pay?pa=... link from the QR code")
         return value
 

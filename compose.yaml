@@ -28,9 +28,10 @@ services:
     environment:
       ENVIRONMENT: production
       # nginx sets X-Real-IP to the visitor's address. Its requests reach the container from
-      # this network's gateway, so only that subnet may set the header.
-      CLIENT_IP_HEADER: x-real-ip
-      TRUSTED_PROXIES: 172.31.88.0/24
+      # this network's gateway, so only that subnet may set the header. Defaults only: a value
+      # in .env (e.g. behind a CDN) wins, as compose reads .env for these too.
+      CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-x-real-ip}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.31.88.0/24}
     networks:
       - api
     ports:

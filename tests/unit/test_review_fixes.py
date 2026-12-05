@@ -492,7 +492,15 @@ def test_media_base_url_rules() -> None:
     assert _settings(media_base_url="HTTPS://Media.Example.com/v1/").media_base_url == (
         "https://media.example.com/v1"
     )
-    for bad in ("https://media.example.com/v1#x", "https://u:p@media.example.com"):
+    assert _settings(media_base_url="https://media.example.com:8443/v1").media_base_url == (
+        "https://media.example.com:8443/v1"
+    )
+    for bad in (
+        "https://media.example.com/v1#x",
+        "https://u:p@media.example.com",
+        "https://media.example.com:bad/v1",
+        "https://media.example.com:65536/v1",
+    ):
         with pytest.raises(ValidationError):
             _settings(media_base_url=bad)
 
@@ -500,6 +508,11 @@ def test_media_base_url_rules() -> None:
 def test_upi_qr_payload_must_be_a_upi_link() -> None:
     link = "upi://pay?pa=shop@paytm&pn=Shop&sign=abc+/="
     assert _settings(upi_qr_payload=f"  {link} ").upi_qr_payload == link
-    for bad in ("https://pay.example/x", "upi://pay?pn=NoPayee"):
+    for bad in (
+        "https://pay.example/x",
+        "upi://pay?pn=NoPayee",
+        "upi://pay?xpa=shop@paytm",
+        "upi://pay?pa=",
+    ):
         with pytest.raises(ValidationError, match="UPI_QR_PAYLOAD"):
             _settings(upi_qr_payload=bad)
