@@ -216,6 +216,11 @@ async def test_short_code_collision_retries_and_idempotent_create(
     )
     assert {r.status_code for r in results} == {201}
     assert len({r.json()["id"] for r in results}) == 1
+    # Racing retries all hold the same, working token.
+    assert len({r.json()["access_token"] for r in results}) == 1
+    order_id, token = results[0].json()["id"], results[0].json()["access_token"]
+    res = await client.get(f"{API}/orders/{order_id}", headers={"X-Order-Token": token})
+    assert res.status_code == 200
 
 
 async def test_sweep_deletes_unreferenced_keys_only(

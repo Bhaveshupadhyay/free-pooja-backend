@@ -8,7 +8,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 
-from free_pooja.core.security import generate_access_token, generate_short_code, hash_token
+from free_pooja.core.security import (
+    generate_access_token,
+    generate_short_code,
+    hash_token,
+    tokens_match,
+)
 from free_pooja.domain.enums import DakshinaChoice, JobStage, OrderMode, RecordingSlot
 from free_pooja.domain.errors import (
     CaptchaFailedError,
@@ -91,14 +96,21 @@ class OrderService:
         """Create a draft order.
 
         With an `idempotency_key`, a retry of a create that already committed (the
-        response was lost) returns that same order instead of a second one. Only its
-        token hash is stored, so the retry gets a fresh token and the old one stops
-        working; the client keeps whichever response it actually receives.
+        response was lost) returns that same order instead of a second one. The token is
+        derived from the key with the server secret, so every response for one key
+        carries the same token, whatever order they arrive in. That is no weaker than a
+        random token: whoever holds the key could already replay the request to get one.
+        Only hashes of the key and the token are stored.
         """
         key_hash = hash_token(idempotency_key) if idempotency_key else None
+        token = (
+            self._hasher.hash(f"order-access-token:{idempotency_key}")
+            if idempotency_key
+            else generate_access_token()
+        )
         if key_hash is not None:
             async with self._uow_factory() as uow:
-                existing = await self._reissue_for_retry(uow, key_hash)
+                existing = await self._return_existing(uow, key_hash, token)
             if existing is not None:
                 return existing
 
@@ -107,7 +119,6 @@ class OrderService:
 
         now = self._clock.now()
         ip_hash = self._hasher.hash(client.ip) if client.ip else None
-        token = generate_access_token()
 
         try:
             async with self._uow_factory() as uow:
@@ -117,7 +128,7 @@ class OrderService:
                     if key_hash is not None:
                         # A concurrent request with this key may have committed while we
                         # waited for the lock (and used the last slot): return its order.
-                        existing = await self._reissue_for_retry(uow, key_hash)
+                        existing = await self._return_existing(uow, key_hash, token)
                         if existing is not None:
                             return existing
                     recent = await uow.orders.count_created_by_ip_since(
@@ -162,7 +173,7 @@ class OrderService:
             # A concurrent request with the same key committed first: return that order.
             assert key_hash is not None
             async with self._uow_factory() as uow:
-                existing = await self._reissue_for_retry(uow, key_hash)
+                existing = await self._return_existing(uow, key_hash, token)
             if existing is None:
                 raise
             return existing
@@ -171,14 +182,18 @@ class OrderService:
         return CreatedOrder(order=order, access_token=token)
 
     @staticmethod
-    async def _reissue_for_retry(uow: UnitOfWork, key_hash: str) -> CreatedOrder | None:
-        """Within `uow`: rotate the token of the order created with this key and commit."""
+    async def _return_existing(uow: UnitOfWork, key_hash: str, token: str) -> CreatedOrder | None:
+        """Within `uow`: the order created with this key, if any, with its token.
+
+        The token is normally unchanged; it is re-stored only if the server secret it is
+        derived from was rotated since the order was created.
+        """
         order = await uow.orders.get_by_idempotency_key(key_hash)
         if order is None:
             return None
-        token = generate_access_token()
-        order.access_token_hash = hash_token(token)
-        await uow.orders.save(order)
+        if not tokens_match(token, order.access_token_hash):
+            order.access_token_hash = hash_token(token)
+            await uow.orders.save(order)
         recordings = await uow.recordings.list_for_order(order.id)
         await uow.commit()
         logger.info("order create retried", extra={"order_id": str(order.id)})

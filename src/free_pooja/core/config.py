@@ -166,10 +166,17 @@ class Settings(BaseSettings):
     def _media_url(cls, value: str) -> str:
         if not value:
             return value
-        parts = urlsplit(value)
-        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.query:
-            raise ValueError(f"{value!r} is not a base URL like https://media.example.com")
-        return value.rstrip("/")
+        parts = urlsplit(value.strip())
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.query
+            or parts.fragment
+            or "@" in parts.netloc
+        ):
+            raise ValueError(f"{value!r} is not a base URL like https://media.example.com/v1")
+        # Normalised, so the production check below can compare plain strings.
+        return f"{parts.scheme}://{parts.netloc.lower()}{parts.path}".rstrip("/")
 
     @field_validator("dakshina_amounts", mode="before")
     @classmethod
@@ -216,7 +223,11 @@ class Settings(BaseSettings):
             problems.append(
                 "STORAGE_BACKEND=local keeps clips on the container's disk; use r2 or supabase"
             )
-        if self.media_base_url.startswith("http://") or ".r2.dev" in self.media_base_url:
+        media = urlsplit(self.media_base_url)
+        media_host = media.hostname or ""
+        if self.media_base_url and (
+            media.scheme != "https" or media_host == "r2.dev" or media_host.endswith(".r2.dev")
+        ):
             problems.append(
                 "MEDIA_BASE_URL must be https on a custom domain (r2.dev is rate-limited)"
             )

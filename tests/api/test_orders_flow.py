@@ -289,11 +289,16 @@ async def test_idempotent_create_returns_same_order(
     assert first.status_code == retry.status_code == 201
     assert first.json()["id"] == retry.json()["id"]
     order_id = retry.json()["id"]
-    # The retry's token works; the lost response's token no longer does.
-    new = {"X-Order-Token": retry.json()["access_token"]}
-    old = {"X-Order-Token": first.json()["access_token"]}
-    assert (await client.get(f"{API}/orders/{order_id}", headers=new)).status_code == 200
-    assert (await client.get(f"{API}/orders/{order_id}", headers=old)).status_code == 404
+    # Both responses carry the same token, so whichever arrives last still works.
+    assert first.json()["access_token"] == retry.json()["access_token"]
+    headers = {"X-Order-Token": first.json()["access_token"]}
+    assert (await client.get(f"{API}/orders/{order_id}", headers=headers)).status_code == 200
+
+    # Another key gets another token.
+    other = await client.post(
+        f"{API}/orders", json=order_payload, headers={"Idempotency-Key": "submit_fedcba9876543210"}
+    )
+    assert other.json()["access_token"] != first.json()["access_token"]
 
 
 async def test_retried_event_batch_is_stored_once(

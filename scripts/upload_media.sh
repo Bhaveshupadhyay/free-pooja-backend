@@ -14,6 +14,10 @@ set -euo pipefail
 bucket="${1:?bucket name}"
 src="${2:?source directory}"
 prefix="${3:-v1}"
+# "v1/" or "/v1" would upload to "v1//clips/..." or "/v1/...": trim the slashes.
+while [ "${prefix%/}" != "$prefix" ]; do prefix="${prefix%/}"; done
+while [ "${prefix#/}" != "$prefix" ]; do prefix="${prefix#/}"; done
+[ -n "$prefix" ] || { echo "prefix must not be empty" >&2; exit 2; }
 
 cd "$src"
 find . -type f \( -iname '*.mp4' -o -iname '*.jpg' -o -iname '*.png' \) -print0 | sort -z |

@@ -164,11 +164,18 @@ class RecordingService:
         reply was in flight), so the outcome is checked in a fresh transaction rather
         than assumed. If even that fails, the key stays queued for the sweeper, which
         makes the same check.
+
+        If the queue row is already gone, a sweeper may have taken it while `put` was
+        still running and deleted the object before the write landed. The key is unique
+        to this attempt, so it is deleted here unless a recording points to it.
         """
         try:
-            await delete_queued_key(self._uow_factory, self._storage, key)
+            if not await delete_queued_key(self._uow_factory, self._storage, key):
+                async with self._uow_factory() as uow:
+                    if not await uow.recordings.key_in_use(key):
+                        await self._storage.delete(key)
         except Exception:
-            logger.warning("unpublished clip left queued for the sweeper", exc_info=True)
+            logger.warning("unpublished clip may be left behind", extra={"key": key}, exc_info=True)
 
 
 async def delete_queued_key(

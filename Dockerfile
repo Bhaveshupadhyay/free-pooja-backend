@@ -15,7 +15,7 @@ RUN useradd --create-home --uid 10001 app
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
 # LOCAL_STORAGE_DIR (dev/staging only) must be writable by the app user. Mount a volume
-# here to keep clips across container replacements; production uses Supabase Storage.
+# here to keep clips across container replacements; production uses R2 (or Supabase Storage).
 RUN mkdir -p /app/.data/storage && chown -R app:app /app/.data
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 LOG_JSON=true
 USER app
@@ -23,5 +23,4 @@ EXPOSE 8000
 HEALTHCHECK CMD python -c "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status==200 else 1)"
 # Uvicorn must not rewrite the client address from forwarded headers: the app decides
 # which header to believe, and only from TRUSTED_PROXIES (see api/deps.get_client_ip).
-CMD ["uvicorn", "--factory",
-        "free_pooja.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
+CMD ["uvicorn", "--factory", "free_pooja.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

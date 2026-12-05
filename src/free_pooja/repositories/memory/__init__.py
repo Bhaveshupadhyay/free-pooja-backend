@@ -34,6 +34,8 @@ class InMemoryStore:
     storage_cleanup: dict[str, datetime] = field(default_factory=dict)
     last_job_id: int = 0
     ip_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    # Per-key row locks for the cleanup queue, like FOR UPDATE in Postgres.
+    cleanup_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 
 
 @dataclass
@@ -176,10 +178,22 @@ class _Events:
 
 
 class _StorageCleanup:
-    def __init__(self, store: InMemoryStore, pending: _Pending, now: Callable[[], datetime]):
+    """Claimed and selected keys stay locked until the unit of work ends, as rows do."""
+
+    def __init__(
+        self,
+        store: InMemoryStore,
+        pending: _Pending,
+        now: Callable[[], datetime],
+        held: list[asyncio.Lock],
+    ):
         self._s = store
         self._p = pending
         self._now = now
+        self._held = held
+
+    def _lock(self, key: str) -> asyncio.Lock:
+        return self._s.cleanup_locks.setdefault(key, asyncio.Lock())
 
     def _visible(self) -> set[str]:
         return (set(self._s.storage_cleanup) | set(self._p.cleanup_added)) - (
@@ -191,6 +205,11 @@ class _StorageCleanup:
         self._p.cleanup_added[key] = self._now()
 
     async def claim(self, key: str) -> bool:
+        # Like DELETE ... RETURNING: wait for another holder, then re-check.
+        lock = self._lock(key)
+        if lock not in self._held:
+            await lock.acquire()
+            self._held.append(lock)
         present = key in self._visible()
         self._p.cleanup_added.pop(key, None)
         self._p.cleanup_removed.add(key)
@@ -201,7 +220,19 @@ class _StorageCleanup:
         stale = sorted(
             (at, key) for key, at in queued.items() if key in self._visible() and at < before
         )
-        return [key for _, key in stale[:limit]]
+        # Like FOR UPDATE SKIP LOCKED: skip keys another unit of work holds, lock the rest.
+        claimed: list[str] = []
+        for _, key in stale:
+            if len(claimed) == limit:
+                break
+            lock = self._lock(key)
+            if lock not in self._held:
+                if lock.locked():
+                    continue
+                await lock.acquire()
+                self._held.append(lock)
+            claimed.append(key)
+        return claimed
 
 
 class InMemoryUnitOfWork:
@@ -224,7 +255,9 @@ class InMemoryUnitOfWork:
         self.recordings = _Recordings(self._store, self._pending)
         self.jobs = _Jobs(self._store, self._pending)
         self.events = _Events(self._store, self._pending, self._lock_ip_quota)
-        self.storage_cleanup = _StorageCleanup(self._store, self._pending, self._now)
+        self.storage_cleanup = _StorageCleanup(
+            self._store, self._pending, self._now, self._held_locks
+        )
 
     async def _lock_ip_quota(self, key: str) -> None:
         lock = self._store.ip_locks.setdefault(key, asyncio.Lock())

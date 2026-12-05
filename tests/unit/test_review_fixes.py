@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -341,10 +342,40 @@ async def test_publish_fails_cleanly_if_sweeper_took_the_attempt() -> None:
                 await uow.storage_cleanup.claim(key)
                 await uow.commit()
 
-    recordings._storage = _SweptStorage()
+    swept = _SweptStorage()
+    recordings._storage = swept
     with pytest.raises(StorageError, match="too long"):
         await recordings.upload(order_id, token, RecordingSlot.NAME, b"x", "audio/webm", None)
     assert factory.store.recordings == {}
+    # The sweeper deleted before the write landed; the late object is removed anyway.
+    assert swept.objects == {}
+
+
+async def test_cleanup_keys_stay_locked_until_the_unit_of_work_ends() -> None:
+    clock = _Clock()
+    factory = InMemoryUnitOfWorkFactory(now=clock.now)
+    async with factory() as uow:
+        await uow.storage_cleanup.add("k")
+        await uow.commit()
+    clock.current += timedelta(hours=2)
+
+    async with factory() as sweeping:
+        assert await sweeping.storage_cleanup.claim_stale(clock.now(), 10) == ["k"]
+        async with factory() as other:
+            # Like SKIP LOCKED: a second sweeper doesn't see the selected key.
+            assert await other.storage_cleanup.claim_stale(clock.now(), 10) == []
+            await other.rollback()
+
+        async def publish() -> bool:
+            async with factory() as uow:
+                return await uow.storage_cleanup.claim("k")
+
+        waiting = asyncio.create_task(publish())
+        await asyncio.sleep(0)
+        assert not waiting.done()  # blocked on the sweeper's lock
+        assert await sweeping.storage_cleanup.claim("k")
+        await sweeping.commit()
+    assert await waiting is False  # re-checked after the lock: already gone
 
 
 # --- Cloudflare R2 -----------------------------------------------------------------------
@@ -455,3 +486,12 @@ def test_media_base_url_rules() -> None:
     assert _settings(**prod, media_base_url="https://media.example.com").is_production
     with pytest.raises(ValidationError, match=r"r2\.dev"):
         _settings(**prod, media_base_url="https://pub-abc.r2.dev")
+    for upper in ("HTTP://media.example.com", "https://pub-abc.R2.DEV"):
+        with pytest.raises(ValidationError, match="MEDIA_BASE_URL"):
+            _settings(**prod, media_base_url=upper)
+    assert _settings(media_base_url="HTTPS://Media.Example.com/v1/").media_base_url == (
+        "https://media.example.com/v1"
+    )
+    for bad in ("https://media.example.com/v1#x", "https://u:p@media.example.com"):
+        with pytest.raises(ValidationError):
+            _settings(media_base_url=bad)
