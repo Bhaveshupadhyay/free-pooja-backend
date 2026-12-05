@@ -1,0 +1,123 @@
+# Free Pooja backend
+
+FastAPI service for the personalised sankalp MVP (`docs/backend_system_design.md`, Section 0).
+The website sends four tapped choices (gender, नगर/ग्राम, intention, family yes/no), the
+user's voice clip for each stop and funnel events. Name, parent, gotra, city and family
+are never typed: the user says them aloud, and the clips are the record. This
+service stores them in **Supabase Postgres** (and the clips in object storage). On
+completion it puts an `assemble` job in the Postgres queue **in the same transaction**, so
+a confirmed order can never exist without its job.
+
+Audio assembly, the WhatsApp webhook and the muhurat scheduler are **not built yet**. A
+future worker claims `assemble` jobs (`FOR UPDATE SKIP LOCKED`, design 5.2) and reads the
+order and its `order_recordings` to build the MP3 with ffmpeg.
+
+## Quick start
+
+```bash
+cp .env.example .env          # set DATABASE_URL to your Supabase connection string
+uv sync
+uv run alembic upgrade head   # create the tables
+make dev                      # http://localhost:8000/docs
+```
+
+## API (v1)
+
+| Method | Path | What |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/config` | Public settings for the site (WhatsApp number, UPI payee, dakshina amounts, Turnstile site key) |
+| `POST` | `/api/v1/orders` | The tap-only form (`gender`, `place_form`, `intention`, `has_family`) → draft order. Returns `access_token` **once** |
+| `GET` | `/api/v1/orders/{id}` | Status, required / uploaded / missing slots |
+| `POST` | `/api/v1/orders/{id}/start` | Sankalp started (`mode`: `voice` or `read_along`). Idempotent, also used to resume |
+| `PUT` | `/api/v1/orders/{id}/recordings/{slot}` | Multipart voice clip for a stop (`repeat_1..3`, `city`, `gotra`, `parent`, `name`, `family`). Re-uploading replaces it |
+| `POST` | `/api/v1/orders/{id}/complete` | All required slots uploaded → `confirmed` + `assemble` job. Idempotent |
+| `POST` | `/api/v1/orders/{id}/dakshina` | Chip tapped / "बाद में" / "दक्षिणा दे दी" (honour system) |
+| `POST` | `/api/v1/events` | Funnel events (design 0.10) |
+| `GET` | `/healthz`, `/readyz` | Liveness, readiness (checks the DB) |
+
+Order calls need the `X-Order-Token` header. A wrong token gets the same `404` as a missing
+order, so order ids can't be probed. Errors always have this shape:
+`{"error": {"code", "message", "details", "request_id"}}`.
+
+## Architecture
+
+```
+src/free_pooja/
+  domain/          pure business code: entities + state machine (models.py), enums, errors,
+                   ports.py (the Protocols every adapter implements)
+  services/        use cases: OrderService, RecordingService, EventService
+  repositories/    sqlalchemy/ (Postgres adapters + UnitOfWork), memory/ (fakes for tests)
+  storage/         LocalFileStorage, SupabaseStorage, InMemoryStorage
+  integrations/    Cloudflare Turnstile (or a no-op verifier)
+  db/              tables + engine (persistence only)
+  api/             FastAPI routes, schemas, deps, error mapping, middleware
+  container.py     composition root: the only place that picks the adapter for each port
+  main.py          create_app() factory
+migrations/        Alembic (source of truth for the live schema)
+```
+
+**Dependency injection.** Services take their collaborators (`UnitOfWorkFactory`,
+`ObjectStorage`, `CaptchaVerifier`, `Clock`, `Hasher`) in their constructors and only
+know the Protocols in `domain/ports.py`. `container.py` wires the concrete adapters, and
+routes receive services through `Annotated[..., Depends(...)]` providers in `api/deps.py`.
+Tests build the same app with in-memory adapters (`tests/conftest.py`) and need no
+database.
+
+**Common changes:**
+
+* *Move clips to R2/S3.* Add an adapter with `put`/`delete` in `storage/adapters.py` and
+  select it in `container.build_storage`.
+* *Swap the queue for SQS.* Implement `JobQueue` and wire it in `container.py`. Note that
+  you then lose the same-transaction guarantee, so use an outbox.
+* *Add the WhatsApp webhook.* Add a new service (phone limits, code → order) and a route
+  module. The domain `Order` already has `wa_message_at`, `muhurat_at` and `phone_hash`.
+* *Add the assembly worker.* A separate entrypoint (`python -m free_pooja.worker`) that
+  builds the same `Container` and claims `assemble` jobs.
+* *Change the schema.* Edit `db/tables.py`, then
+  `make migration m="..."` → review → `make migrate`.
+
+## Supabase setup
+
+1. **Database URL.** Go to Project Settings → Database → Connection string → URI. Use the
+   *Session pooler* (port 5432) or the direct connection, and change the scheme to
+   `postgresql+psycopg://`. Prepared statements are turned off, so the transaction pooler
+   (6543) works too.
+2. **Run** `uv run alembic upgrade head`. Every table gets **row-level security with no
+   policies**, so Supabase's public REST API (anon key) can't read or write them. The API
+   connects as the owner and isn't affected.
+3. **Voice clips.** To store them in Supabase Storage, create a **private** bucket
+   `recordings`, then set `STORAGE_BACKEND=supabase`, `SUPABASE_URL` and
+   `SUPABASE_SERVICE_ROLE_KEY` (server-side only, never in the website).
+
+## Development
+
+```bash
+make check                     # ruff + mypy (strict) + tests
+TEST_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/pooja_test make test-integration
+docker build -t free-pooja-api .
+```
+
+The integration test **drops and re-creates the schema**. Point it only at a throwaway
+database.
+
+## Where the user's voice goes
+
+Each stop's clip is uploaded as soon as the user finishes speaking, and stored at
+`orders/{order_id}/raw/{slot}.webm|.m4a` in object storage (Supabase Storage bucket
+`recordings` in production, `./.data/storage` locally). The `order_recordings` table has
+one row per slot (`city`, `gotra`, `parent`, `name`, `family`, `repeat_1..3`) with its
+`storage_key`, MIME type and duration. A worker gets an order's clips with:
+
+```sql
+SELECT slot, storage_key, mime FROM order_recordings WHERE order_id = $1;
+```
+
+The `name`, `gotra`, ... text columns on `orders` stay empty for now. They are there for
+Phase 2: transcribe the clips (speech-to-text), then render the names in the Pandit's voice.
+
+## Privacy
+
+Names, gotra, city and voice clips are personal data. They are never logged: logs carry
+order ids and request ids only. Validation errors don't echo the submitted values. IPs are
+stored only as keyed HMAC hashes (`HASH_SALT`). Still to do before launch: column
+encryption for PII and the 7-day deletion of clips after delivery (design 0.9).
