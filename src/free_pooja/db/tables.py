@@ -21,6 +21,7 @@ from sqlalchemy import (
     Index,
     Integer,
     MetaData,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -179,3 +180,32 @@ class StorageCleanupRow(Base):
 
     storage_key: Mapped[str] = mapped_column(Text, primary_key=True)
     created_at: Mapped[datetime] = mapped_column(TimestampTZ, server_default=func.now())
+
+
+class SiteSettingsRow(Base):
+    """One row (id 1) of site values the team edits in the database, no redeploy needed.
+
+    NULL means "use the environment's value". An empty upi_qr_payload means "no QR".
+    """
+
+    __tablename__ = "site_settings"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="one_row"),
+        CheckConstraint(
+            "upi_payee_address IS NULL OR upi_payee_address ~ '^[^@[:space:]]+@[^@[:space:]]+$'",
+            name="upi_payee_address",
+        ),
+        CheckConstraint(
+            "upi_payee_name IS NULL OR length(btrim(upi_payee_name)) > 0",
+            name="upi_payee_name",
+        ),
+        CheckConstraint(
+            "upi_qr_payload IS NULL OR upi_qr_payload = '' OR upi_qr_payload LIKE 'upi://pay?%'",
+            name="upi_qr_payload",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, server_default="1")
+    upi_payee_address: Mapped[str | None] = mapped_column(Text)
+    upi_payee_name: Mapped[str | None] = mapped_column(Text)
+    upi_qr_payload: Mapped[str | None] = mapped_column(Text)

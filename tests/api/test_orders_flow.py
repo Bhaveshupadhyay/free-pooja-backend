@@ -9,6 +9,7 @@ import pytest
 from free_pooja.container import Container
 from free_pooja.core.config import Settings
 from free_pooja.domain.enums import JobStage
+from free_pooja.domain.models import SiteSettings
 from free_pooja.main import create_app
 from free_pooja.repositories.memory import InMemoryUnitOfWorkFactory
 from free_pooja.services.orders import OrderService
@@ -207,10 +208,23 @@ async def test_public_config_and_health(client: httpx.AsyncClient) -> None:
     assert res.json()["dakshina_amounts"] == [21, 51, 101, 251]
     assert res.json()["media_base_url"] is None
     assert res.json()["upi"]["qr_payload"] is None
+    assert res.json()["upi"]["payee_address"] == "gauseva@upi"
     assert (await client.get("/healthz")).json() == {"status": "ok"}
     res = await client.get("/readyz")
     assert res.status_code == 200
     assert res.headers["x-request-id"]
+
+
+async def test_public_config_takes_the_payee_from_site_settings(
+    client: httpx.AsyncClient, container: Container, clock: FakeClock
+) -> None:
+    assert isinstance(container.uow_factory, InMemoryUnitOfWorkFactory)
+    container.uow_factory.store.site_settings = SiteSettings(
+        upi_payee_address="me@okaxis", upi_payee_name="Gau Seva Trust"
+    )
+    clock.advance(seconds=31)  # past the cache of an earlier read, if any
+    upi = (await client.get(f"{API}/config")).json()["upi"]
+    assert upi == {"payee_address": "me@okaxis", "payee_name": "Gau Seva Trust", "qr_payload": None}
 
 
 async def test_rerecording_replaces_clip_and_cleans_up_old_one(

@@ -16,6 +16,7 @@ from free_pooja.core.config import Settings
 from free_pooja.services.events import EventService
 from free_pooja.services.orders import ClientContext, OrderService
 from free_pooja.services.recordings import RecordingService
+from free_pooja.services.site_config import SiteConfigService
 
 
 def get_container(request: Request) -> Container:
@@ -40,6 +41,10 @@ def get_recording_service(container: ContainerDep) -> RecordingService:
 
 def get_event_service(container: ContainerDep) -> EventService:
     return container.event_service()
+
+
+def get_site_config_service(container: ContainerDep) -> SiteConfigService:
+    return container.site_config_service()
 
 
 def _is_trusted(host: str, proxies: list[IPv4Network | IPv6Network]) -> bool:
@@ -83,6 +88,7 @@ SettingsDep = Annotated[Settings, Depends(get_settings_dep)]
 OrderServiceDep = Annotated[OrderService, Depends(get_order_service)]
 RecordingServiceDep = Annotated[RecordingService, Depends(get_recording_service)]
 EventServiceDep = Annotated[EventService, Depends(get_event_service)]
+SiteConfigServiceDep = Annotated[SiteConfigService, Depends(get_site_config_service)]
 ClientContextDep = Annotated[ClientContext, Depends(get_client_context)]
 # No length rules here: any wrong token, short or long, gets the same 404 from the
 # access check, so the API never hints at what a valid token looks like.

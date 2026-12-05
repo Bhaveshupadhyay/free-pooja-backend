@@ -13,7 +13,7 @@ from types import TracebackType
 from typing import Protocol, Self
 
 from free_pooja.domain.enums import JobStage
-from free_pooja.domain.models import Job, Order, OrderEvent, Recording
+from free_pooja.domain.models import Job, Order, OrderEvent, Recording, SiteSettings
 
 # --- Persistence ------------------------------------------------------------------------------
 
@@ -84,6 +84,12 @@ class StorageCleanupQueue(Protocol):
         ...
 
 
+class SiteSettingsRepository(Protocol):
+    async def get(self) -> SiteSettings:
+        """The site_settings row; every field None when there is no row."""
+        ...
+
+
 class UnitOfWork(Protocol):
     """One database transaction. Everything written through it commits or rolls back together."""
 
@@ -97,6 +103,8 @@ class UnitOfWork(Protocol):
     def events(self) -> EventRepository: ...
     @property
     def storage_cleanup(self) -> StorageCleanupQueue: ...
+    @property
+    def site_settings(self) -> SiteSettingsRepository: ...
 
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
@@ -144,6 +152,7 @@ __all__ = [
     "ObjectStorage",
     "OrderRepository",
     "RecordingRepository",
+    "SiteSettingsRepository",
     "StorageCleanupQueue",
     "UnitOfWork",
     "UnitOfWorkFactory",

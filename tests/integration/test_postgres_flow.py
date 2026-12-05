@@ -19,6 +19,7 @@ from pathlib import Path
 import httpx
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from free_pooja.container import build_container
 from free_pooja.core.config import Environment, Settings
@@ -291,3 +292,34 @@ async def test_concurrent_anonymous_batches_respect_cap(
             assert sorted(r.status_code for r in results) == [202, 202, 429, 429, 429]
             # Replaying an accepted batch at the cap still succeeds.
             assert (await c.post(f"{API}/events", json=accepted[0])).status_code == 202
+
+
+async def test_public_config_reads_the_payee_from_site_settings(
+    client: httpx.AsyncClient,
+) -> None:
+    container = client._transport.app.state.container  # type: ignore[attr-defined]
+    async with container.uow_factory() as uow:
+        session = uow._session
+        # The migration created the one row; the table refuses a second one or a bad value.
+        for bad in (
+            "INSERT INTO site_settings (id) VALUES (2)",
+            "UPDATE site_settings SET upi_payee_address = 'not a upi id'",
+            "UPDATE site_settings SET upi_qr_payload = 'https://example.com'",
+        ):
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    await session.execute(text(bad))
+        await session.execute(
+            text("UPDATE site_settings SET upi_payee_address = 'me@okaxis', upi_qr_payload = ''")
+        )
+        await uow.commit()
+    try:
+        upi = (await client.get(f"{API}/config")).json()["upi"]
+        assert upi["payee_address"] == "me@okaxis"
+        assert upi["qr_payload"] is None
+    finally:
+        async with container.uow_factory() as uow:
+            await uow._session.execute(
+                text("UPDATE site_settings SET upi_payee_address = NULL, upi_qr_payload = NULL")
+            )
+            await uow.commit()

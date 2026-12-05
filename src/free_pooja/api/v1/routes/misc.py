@@ -7,6 +7,7 @@ from free_pooja.api.deps import (
     EventServiceDep,
     OptionalOrderToken,
     SettingsDep,
+    SiteConfigServiceDep,
 )
 from free_pooja.api.v1.schemas import (
     PublicConfigResponse,
@@ -20,13 +21,17 @@ router = APIRouter(tags=["site"])
 
 
 @router.get("/config", response_model=PublicConfigResponse, summary="Public settings for the site")
-async def public_config(settings: SettingsDep) -> PublicConfigResponse:
+async def public_config(
+    settings: SettingsDep, site_config: SiteConfigServiceDep
+) -> PublicConfigResponse:
+    # The payee can be changed in the site_settings table; the rest comes from .env.
+    payee = await site_config.upi_payee()
     return PublicConfigResponse(
         whatsapp_number=settings.whatsapp_number,
         upi=UpiConfig(
-            payee_address=settings.upi_payee_address,
-            payee_name=settings.upi_payee_name,
-            qr_payload=settings.upi_qr_payload or None,
+            payee_address=payee.payee_address,
+            payee_name=payee.payee_name,
+            qr_payload=payee.qr_payload,
         ),
         dakshina_amounts=settings.dakshina_amounts,
         turnstile_site_key=settings.turnstile_site_key or None,

@@ -16,11 +16,12 @@ from free_pooja.db.tables import (
     OrderEventRow,
     OrderRecordingRow,
     OrderRow,
+    SiteSettingsRow,
     StorageCleanupRow,
 )
 from free_pooja.domain.enums import JobStage, JobStatus
 from free_pooja.domain.errors import DuplicateIdempotencyKeyError, ShortCodeTakenError
-from free_pooja.domain.models import Job, Order, OrderEvent, Recording
+from free_pooja.domain.models import Job, Order, OrderEvent, Recording, SiteSettings
 from free_pooja.repositories.sqlalchemy.mappers import (
     order_to_row,
     row_to_order,
@@ -234,6 +235,21 @@ class SqlStorageCleanupQueue:
             .with_for_update(skip_locked=True)
         )
         return list((await self._session.execute(stmt)).scalars())
+
+
+class SqlSiteSettingsRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self) -> SiteSettings:
+        row = await self._session.get(SiteSettingsRow, 1)
+        if row is None:
+            return SiteSettings()
+        return SiteSettings(
+            upi_payee_address=row.upi_payee_address,
+            upi_payee_name=row.upi_payee_name,
+            upi_qr_payload=row.upi_qr_payload,
+        )
 
 
 async def _advisory_xact_lock(session: AsyncSession, key: str) -> None:
