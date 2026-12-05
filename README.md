@@ -1,6 +1,9 @@
 # Free Pooja backend
 
-FastAPI service for the personalised sankalp MVP (`docs/backend_system_design.md`, Section 0).
+FastAPI service for the personalised sankalp MVP. "Design" section numbers below refer to
+the internal design doc, `docs/backend_system_design.md`, which is kept out of the
+repository (it is in `.gitignore`); ask the maintainer for a copy.
+
 The website sends four tapped choices (gender, नगर/ग्राम, intention, family yes/no), the
 user's voice clip for each stop and funnel events. Name, parent, gotra, city and family
 are never typed: the user says them aloud, and the clips are the record. This

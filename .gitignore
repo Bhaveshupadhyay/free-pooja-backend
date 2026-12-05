@@ -21,3 +21,6 @@ build/
 .idea/shelf/
 .DS_Store
 .wrangler/
+
+# Private design notes, kept locally only
+docs/backend_system_design.md
