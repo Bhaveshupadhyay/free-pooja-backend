@@ -154,6 +154,8 @@ class TrackEventsResponse(BaseModel):
 class UpiConfig(BaseModel):
     payee_address: str
     payee_name: str
+    # The payee's own QR link; when set, the site uses it exactly as given.
+    qr_payload: str | None = None
 
 
 class PublicConfigResponse(BaseModel):

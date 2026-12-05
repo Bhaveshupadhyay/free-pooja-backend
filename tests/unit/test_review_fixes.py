@@ -495,3 +495,11 @@ def test_media_base_url_rules() -> None:
     for bad in ("https://media.example.com/v1#x", "https://u:p@media.example.com"):
         with pytest.raises(ValidationError):
             _settings(media_base_url=bad)
+
+
+def test_upi_qr_payload_must_be_a_upi_link() -> None:
+    link = "upi://pay?pa=shop@paytm&pn=Shop&sign=abc+/="
+    assert _settings(upi_qr_payload=f"  {link} ").upi_qr_payload == link
+    for bad in ("https://pay.example/x", "upi://pay?pn=NoPayee"):
+        with pytest.raises(ValidationError, match="UPI_QR_PAYLOAD"):
+            _settings(upi_qr_payload=bad)

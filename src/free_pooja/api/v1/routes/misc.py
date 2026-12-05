@@ -23,7 +23,11 @@ router = APIRouter(tags=["site"])
 async def public_config(settings: SettingsDep) -> PublicConfigResponse:
     return PublicConfigResponse(
         whatsapp_number=settings.whatsapp_number,
-        upi=UpiConfig(payee_address=settings.upi_payee_address, payee_name=settings.upi_payee_name),
+        upi=UpiConfig(
+            payee_address=settings.upi_payee_address,
+            payee_name=settings.upi_payee_name,
+            qr_payload=settings.upi_qr_payload or None,
+        ),
         dakshina_amounts=settings.dakshina_amounts,
         turnstile_site_key=settings.turnstile_site_key or None,
         max_upload_bytes=settings.max_upload_bytes,

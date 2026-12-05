@@ -116,6 +116,10 @@ class Settings(BaseSettings):
     whatsapp_number: str = ""  # E.164 without "+", e.g. 919876543210
     upi_payee_address: str = ""  # e.g. gauseva@okaxis
     upi_payee_name: str = "Gau Seva"
+    # The exact upi://pay link inside a payee's own QR code (e.g. a signed Paytm merchant
+    # QR). When set, the site shows this QR and opens this link unchanged instead of
+    # building one: editing a signed link (adding an amount) makes UPI apps refuse it.
+    upi_qr_payload: str = ""
     dakshina_amounts: Annotated[list[int], NoDecode] = Field(
         default_factory=lambda: [21, 51, 101, 251]
     )
@@ -177,6 +181,14 @@ class Settings(BaseSettings):
             raise ValueError(f"{value!r} is not a base URL like https://media.example.com/v1")
         # Normalised, so the production check below can compare plain strings.
         return f"{parts.scheme}://{parts.netloc.lower()}{parts.path}".rstrip("/")
+
+    @field_validator("upi_qr_payload")
+    @classmethod
+    def _upi_payload(cls, value: str) -> str:
+        value = value.strip()
+        if value and (not value.startswith("upi://pay?") or "pa=" not in value):
+            raise ValueError("UPI_QR_PAYLOAD must be the upi://pay?pa=... link from the QR code")
+        return value
 
     @field_validator("dakshina_amounts", mode="before")
     @classmethod
