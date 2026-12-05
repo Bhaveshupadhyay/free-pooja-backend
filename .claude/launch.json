@@ -7,7 +7,8 @@
       "runtimeArgs": [
         "run",
         "uvicorn",
-        "free_pooja.main:app",
+        "--factory",
+        "free_pooja.main:create_app",
         "--reload",
         "--port",
         "8000"

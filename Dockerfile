@@ -23,4 +23,5 @@ EXPOSE 8000
 HEALTHCHECK CMD python -c "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status==200 else 1)"
 # Uvicorn must not rewrite the client address from forwarded headers: the app decides
 # which header to believe, and only from TRUSTED_PROXIES (see api/deps.get_client_ip).
-CMD ["uvicorn", "free_pooja.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
+CMD ["uvicorn", "--factory",
+        "free_pooja.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

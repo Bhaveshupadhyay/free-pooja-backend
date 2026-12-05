@@ -4,7 +4,7 @@ install:            ## Install dependencies
 	uv sync
 
 dev:                ## Run the API with auto-reload on :8000
-	uv run uvicorn free_pooja.main:app --reload --port 8000
+	uv run uvicorn --factory free_pooja.main:create_app --reload --port 8000
 
 test:               ## Unit + API tests (no database needed)
 	uv run pytest

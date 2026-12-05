@@ -1,4 +1,4 @@
-"""Application factory. Run with: uv run uvicorn free_pooja.main:app --reload"""
+"""Application factory. Run with: uv run uvicorn --factory free_pooja.main:create_app --reload"""
 
 from __future__ import annotations
 
@@ -76,5 +76,3 @@ def _max_request_bytes(settings: Settings) -> int:
     # The largest legitimate body is one clip plus its multipart framing and form fields.
     return settings.max_upload_bytes + 64 * 1024
 
-
-app = create_app()
