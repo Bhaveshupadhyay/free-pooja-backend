@@ -163,3 +163,5 @@ class PublicConfigResponse(BaseModel):
     turnstile_site_key: str | None
     max_upload_bytes: int
     asset_version: int
+    # Where the Pandit videos are streamed from; null until configured.
+    media_base_url: str | None

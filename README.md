@@ -47,7 +47,7 @@ src/free_pooja/
                    ports.py (the Protocols every adapter implements)
   services/        use cases: OrderService, RecordingService, EventService
   repositories/    sqlalchemy/ (Postgres adapters + UnitOfWork), memory/ (fakes for tests)
-  storage/         LocalFileStorage, SupabaseStorage, InMemoryStorage
+  storage/         R2Storage, SupabaseStorage, LocalFileStorage, InMemoryStorage
   integrations/    Cloudflare Turnstile (or a no-op verifier)
   db/              tables + engine (persistence only)
   api/             FastAPI routes, schemas, deps, error mapping, middleware
@@ -65,8 +65,8 @@ database.
 
 **Common changes:**
 
-* *Move clips to R2/S3.* Add an adapter with `put`/`delete` in `storage/adapters.py` and
-  select it in `container.build_storage`.
+* *Another object store.* Add an adapter with `put`/`delete` in `storage/adapters.py`
+  and select it in `container.build_storage` (`R2Storage` works with any S3 endpoint).
 * *Swap the queue for SQS.* Implement `JobQueue` and wire it in `container.py`. Note that
   you then lose the same-transaction guarantee, so use an outbox.
 * *Add the WhatsApp webhook.* Add a new service (phone limits, code → order) and a route
@@ -85,15 +85,40 @@ database.
 2. **Run** `uv run alembic upgrade head`. Every table gets **row-level security with no
    policies**, so Supabase's public REST API (anon key) can't read or write them. The API
    connects as the owner and isn't affected.
-3. **Voice clips.** To store them in Supabase Storage, create a **private** bucket
+3. **Voice clips.** To store them in Cloudflare R2 instead, see *Cloudflare R2* below.
+   To store them in Supabase Storage, create a **private** bucket
    `recordings`, then set `STORAGE_BACKEND=supabase`, `SUPABASE_URL` and
    `SUPABASE_SERVICE_ROLE_KEY` (server-side only, never in the website).
+
+## Cloudflare R2
+
+R2 charges nothing for bandwidth (egress), only for storage over 10 GB a month and per
+request, so it suits both the voice clips and the Pandit videos. Use two buckets:
+
+1. **Enable R2** in the Cloudflare dashboard (R2 → Overview). It asks for a payment
+   method even on the free tier.
+2. **Clips: a private bucket**, e.g. `npx wrangler r2 bucket create pooja-recordings`.
+   Leave public access off. Under R2 → Manage API tokens, create a token with *Object
+   Read & Write* on that bucket only, and set `STORAGE_BACKEND=r2`, `R2_ACCOUNT_ID`,
+   `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET`.
+3. **Pandit videos: a public bucket**, e.g. `pooja-media`, connected to a custom domain
+   (bucket → Settings → Custom Domains, e.g. `media.example.com`). Don't use the
+   `r2.dev` URL in production: it is rate-limited and isn't cached. Upload with
+   `scripts/upload_media.sh pooja-media ~/Downloads/pandit/video/lipsync 1` and set
+   `MEDIA_BASE_URL=https://media.example.com`. `GET /api/v1/config` returns it, and the
+   site plays `{media_base_url}/v{asset_version}/<file>.mp4`. Files are cached for a
+   year; to change a video, upload under a new version and bump `ASSET_VERSION`.
+
+R2 serves the MP4s as plain files with range requests, so they play progressively in the
+browser. For adaptive bitrate streaming (HLS/DASH) you'd need Cloudflare Stream, a
+separate paid product.
 
 ## Deploying
 
 * `ENVIRONMENT=production` refuses to start unless `HASH_SALT` is a random secret (32+
-  characters), `CORS_ORIGINS` lists the website's public origin, and
-  `STORAGE_BACKEND=supabase` (a container's own disk is lost when it is replaced).
+  characters), `CORS_ORIGINS` lists the website's public origin, `STORAGE_BACKEND` is
+  `r2` or `supabase` (a container's own disk is lost when it is replaced), and
+  `MEDIA_BASE_URL`, if set, is https on a custom domain.
 * **Client IP.** Rate limits are keyed on the client IP. Uvicorn runs with
   `--no-proxy-headers`, so a caller can't pick its address with `X-Forwarded-For`. Behind
   a proxy or CDN, set `CLIENT_IP_HEADER` (e.g. `cf-connecting-ip`) and `TRUSTED_PROXIES`
@@ -118,8 +143,8 @@ database.
 
 Each stop's clip is uploaded as soon as the user finishes speaking, and stored at
 `orders/{order_id}/raw/{slot}-{upload_id}.webm|.m4a` in object storage (a new key per
-upload, so a re-recording never overwrites the clip a committed row points to) (Supabase Storage bucket
-`recordings` in production, `./.data/storage` locally). The `order_recordings` table has
+upload, so a re-recording never overwrites the clip a committed row points to). That's
+the private R2 or Supabase bucket in production, and `./.data/storage` locally. The `order_recordings` table has
 one row per slot (`city`, `gotra`, `parent`, `name`, `family`, `repeat_1..3`) with its
 `storage_key`, MIME type and duration.
 

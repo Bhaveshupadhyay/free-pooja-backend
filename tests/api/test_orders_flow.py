@@ -205,6 +205,7 @@ async def test_public_config_and_health(client: httpx.AsyncClient) -> None:
     res = await client.get(f"{API}/config")
     assert res.json()["whatsapp_number"] == "919999999999"
     assert res.json()["dakshina_amounts"] == [21, 51, 101, 251]
+    assert res.json()["media_base_url"] is None
     assert (await client.get("/healthz")).json() == {"status": "ok"}
     res = await client.get("/readyz")
     assert res.status_code == 200

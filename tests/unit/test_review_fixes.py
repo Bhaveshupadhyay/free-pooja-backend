@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,7 +21,12 @@ from free_pooja.repositories.memory import InMemoryUnitOfWork, InMemoryUnitOfWor
 from free_pooja.services.orders import OrderService
 from free_pooja.services.recordings import RecordingService, UploadPolicy
 from free_pooja.services.storage_cleanup import StorageCleanupService
-from free_pooja.storage.adapters import InMemoryStorage, SupabaseStorage
+from free_pooja.storage.adapters import (
+    InMemoryStorage,
+    R2Storage,
+    SupabaseStorage,
+    sigv4_headers,
+)
 
 NOW = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
 
@@ -339,3 +345,113 @@ async def test_publish_fails_cleanly_if_sweeper_took_the_attempt() -> None:
     with pytest.raises(StorageError, match="too long"):
         await recordings.upload(order_id, token, RecordingSlot.NAME, b"x", "audio/webm", None)
     assert factory.store.recordings == {}
+
+
+# --- Cloudflare R2 -----------------------------------------------------------------------
+
+_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+_AWS_SECRET = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"  # AWS's documented example key
+
+
+def test_sigv4_matches_aws_documented_examples() -> None:
+    get = sigv4_headers(
+        method="GET",
+        url="https://examplebucket.s3.amazonaws.com/test.txt",
+        headers={"Range": "bytes=0-9"},
+        payload_sha256=hashlib.sha256(b"").hexdigest(),
+        access_key_id=_AWS_KEY,
+        secret_access_key=_AWS_SECRET,
+        region="us-east-1",
+        now=datetime(2013, 5, 24, tzinfo=UTC),
+    )
+    assert get["Authorization"].endswith(
+        "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    )
+    put = sigv4_headers(
+        method="PUT",
+        url="https://examplebucket.s3.amazonaws.com/test%24file.text",
+        headers={
+            "Date": "Fri, 24 May 2013 00:00:00 GMT",
+            "x-amz-storage-class": "REDUCED_REDUNDANCY",
+        },
+        payload_sha256=hashlib.sha256(b"Welcome to Amazon S3.").hexdigest(),
+        access_key_id=_AWS_KEY,
+        secret_access_key=_AWS_SECRET,
+        region="us-east-1",
+        now=datetime(2013, 5, 24, tzinfo=UTC),
+    )
+    assert put["Authorization"].endswith(
+        "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+    )
+
+
+async def test_r2_put_and_delete_are_signed_s3_requests() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200 if request.method == "PUT" else 204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        storage = R2Storage(
+            http, "acct123", "key-id", "secret", "pooja-recordings", clock=lambda: NOW
+        )
+        await storage.put("orders/1/raw/name-ab.webm", b"opus", "audio/webm")
+        await storage.delete("orders/1/raw/name-ab.webm")
+
+    put, delete = seen
+    assert put.method == "PUT"
+    assert str(put.url) == (
+        "https://acct123.r2.cloudflarestorage.com/pooja-recordings/orders/1/raw/name-ab.webm"
+    )
+    assert put.read() == b"opus"
+    assert put.headers["content-type"] == "audio/webm"
+    assert put.headers["x-amz-content-sha256"] == hashlib.sha256(b"opus").hexdigest()
+    assert put.headers["authorization"].startswith(
+        "AWS4-HMAC-SHA256 Credential=key-id/20261205/auto/s3/aws4_request, "
+        "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature="
+    )
+    assert delete.method == "DELETE"
+
+
+@pytest.mark.parametrize("status", [307, 403, 500])
+async def test_r2_non_2xx_is_a_storage_error(status: int) -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(status))
+    async with httpx.AsyncClient(transport=transport) as http:
+        storage = R2Storage(http, "acct", "k", "s", "b")
+        with pytest.raises(StorageError):
+            await storage.put("k", b"x", "audio/webm")
+        with pytest.raises(StorageError):
+            await storage.delete("k")
+
+
+def test_r2_backend_requires_credentials() -> None:
+    from free_pooja.container import build_storage
+
+    settings = _settings(storage_backend=StorageBackend.R2)
+    with pytest.raises(RuntimeError, match="R2_ACCOUNT_ID"):
+        build_storage(settings, httpx.AsyncClient())
+    configured = _settings(
+        storage_backend=StorageBackend.R2,
+        r2_account_id="acct",
+        r2_access_key_id="k",
+        r2_secret_access_key="s",
+    )
+    assert isinstance(build_storage(configured, httpx.AsyncClient()), R2Storage)
+
+
+def test_media_base_url_rules() -> None:
+    assert _settings(media_base_url="https://media.example.com/").media_base_url == (
+        "https://media.example.com"
+    )
+    with pytest.raises(ValidationError):
+        _settings(media_base_url="media.example.com")
+    prod = {
+        "environment": Environment.PRODUCTION,
+        "hash_salt": "x" * 64,
+        "cors_origins": "https://pooja.example",
+        "storage_backend": StorageBackend.R2,
+    }
+    assert _settings(**prod, media_base_url="https://media.example.com").is_production
+    with pytest.raises(ValidationError, match=r"r2\.dev"):
+        _settings(**prod, media_base_url="https://pub-abc.r2.dev")

@@ -31,6 +31,7 @@ class Environment(StrEnum):
 
 class StorageBackend(StrEnum):
     LOCAL = "local"
+    R2 = "r2"
     SUPABASE = "supabase"
 
 
@@ -78,9 +79,15 @@ class Settings(BaseSettings):
 
     # --- Object storage for voice clips -----------------------------------------------------
     # "local" writes to the container's disk, which is lost when the container is
-    # replaced; production must use "supabase" (or another shared store).
+    # replaced; production must use "r2" or "supabase".
     storage_backend: StorageBackend = StorageBackend.LOCAL
     local_storage_dir: Path = Path("./.data/storage")
+    # Cloudflare R2 (S3 API). A *private* bucket for the clips; the access key comes
+    # from an R2 API token with Object Read & Write on that bucket only.
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: SecretStr = SecretStr("")
+    r2_bucket: str = "pooja-recordings"
     supabase_url: str = ""
     supabase_service_role_key: SecretStr = SecretStr("")
     supabase_storage_bucket: str = "recordings"
@@ -113,6 +120,10 @@ class Settings(BaseSettings):
         default_factory=lambda: [21, 51, 101, 251]
     )
     asset_version: int = 1
+    # Public base URL of the Pandit videos (an R2 bucket on a custom domain, e.g.
+    # https://media.example.com). The site plays `{media_base_url}/{path}`. Don't use
+    # the bucket's r2.dev URL in production: it is rate-limited and uncached.
+    media_base_url: str = ""
 
     @field_validator("cors_origins", "allowed_audio_mime_types", mode="before")
     @classmethod
@@ -148,6 +159,16 @@ class Settings(BaseSettings):
                 )
             origins.append(f"{parts.scheme}://{parts.netloc}".lower())
         return origins
+
+    @field_validator("media_base_url")
+    @classmethod
+    def _media_url(cls, value: str) -> str:
+        if not value:
+            return value
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.query:
+            raise ValueError(f"{value!r} is not a base URL like https://media.example.com")
+        return value.rstrip("/")
 
     @field_validator("dakshina_amounts", mode="before")
     @classmethod
@@ -192,7 +213,11 @@ class Settings(BaseSettings):
             problems.append("CORS_ORIGINS must list the website's public origin(s)")
         if self.storage_backend is StorageBackend.LOCAL:
             problems.append(
-                "STORAGE_BACKEND=local keeps clips on the container's disk; use supabase"
+                "STORAGE_BACKEND=local keeps clips on the container's disk; use r2 or supabase"
+            )
+        if self.media_base_url.startswith("http://") or ".r2.dev" in self.media_base_url:
+            problems.append(
+                "MEDIA_BASE_URL must be https on a custom domain (r2.dev is rate-limited)"
             )
         if problems:
             raise ValueError("invalid production settings: " + "; ".join(problems))

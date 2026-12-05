@@ -28,6 +28,7 @@ async def public_config(settings: SettingsDep) -> PublicConfigResponse:
         turnstile_site_key=settings.turnstile_site_key or None,
         max_upload_bytes=settings.max_upload_bytes,
         asset_version=settings.asset_version,
+        media_base_url=settings.media_base_url or None,
     )
 
 

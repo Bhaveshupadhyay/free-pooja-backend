@@ -30,7 +30,7 @@ from free_pooja.services.events import EventPolicy, EventService
 from free_pooja.services.orders import OrderPolicy, OrderService
 from free_pooja.services.recordings import RecordingService, UploadPolicy
 from free_pooja.services.storage_cleanup import StorageCleanupService
-from free_pooja.storage.adapters import LocalFileStorage, SupabaseStorage
+from free_pooja.storage.adapters import LocalFileStorage, R2Storage, SupabaseStorage
 
 HealthCheck = Callable[[], Awaitable[None]]
 Closer = Callable[[], Awaitable[None]]
@@ -117,6 +117,19 @@ def build_storage(settings: Settings, http: httpx.AsyncClient) -> ObjectStorage:
                 settings.supabase_url,
                 settings.supabase_service_role_key.get_secret_value(),
                 settings.supabase_storage_bucket,
+            )
+        case StorageBackend.R2:
+            secret = settings.r2_secret_access_key.get_secret_value()
+            if not (settings.r2_account_id and settings.r2_access_key_id and secret):
+                raise RuntimeError(
+                    "R2_ACCOUNT_ID, R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are required"
+                )
+            return R2Storage(
+                http,
+                settings.r2_account_id,
+                settings.r2_access_key_id,
+                secret,
+                settings.r2_bucket,
             )
         case StorageBackend.LOCAL:
             return LocalFileStorage(settings.local_storage_dir)
