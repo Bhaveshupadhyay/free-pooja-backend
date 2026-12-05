@@ -8,6 +8,7 @@ from fastapi import APIRouter, File, Form, UploadFile, status
 
 from free_pooja.api.deps import (
     ClientContextDep,
+    IdempotencyKey,
     OrderServiceDep,
     OrderToken,
     RecordingServiceDep,
@@ -36,12 +37,16 @@ router = APIRouter(prefix="/orders", tags=["orders"])
     summary="Submit the form and create a draft order",
 )
 async def create_order(
-    body: CreateOrderRequest, service: OrderServiceDep, client: ClientContextDep
+    body: CreateOrderRequest,
+    service: OrderServiceDep,
+    client: ClientContextDep,
+    idempotency_key: IdempotencyKey = None,
 ) -> CreateOrderResponse:
     created = await service.create_order(
         body.to_details(),
         replace(client, session_id=body.session_id),
         body.captcha_token,
+        idempotency_key=idempotency_key,
     )
     view = OrderView(order=created.order, recordings=[])
     return CreateOrderResponse(
@@ -81,6 +86,8 @@ async def upload_recording(
     file: Annotated[UploadFile, File(description="MediaRecorder blob (WebM/Opus or MP4/AAC)")],
     duration_s: Annotated[float | None, Form(ge=0, le=120)] = None,
 ) -> RecordingResponse:
+    # BodySizeLimitMiddleware already refused bodies far over the limit before parsing;
+    # this is the exact per-file check.
     if file.size is not None and file.size > settings.max_upload_bytes:
         raise PayloadTooLargeError(
             "The recording is too large.", details={"max_bytes": settings.max_upload_bytes}

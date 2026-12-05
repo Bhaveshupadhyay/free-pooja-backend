@@ -36,4 +36,13 @@ class TurnstileVerifier:
             # Fail closed: a bot wave during a Cloudflare blip shouldn't get through.
             logger.warning("turnstile verification request failed", exc_info=True)
             return False
-        return bool(response.json().get("success"))
+        try:
+            payload = response.json()
+        except ValueError:
+            logger.warning("turnstile returned invalid JSON")
+            return False
+        success = payload.get("success") if isinstance(payload, dict) else None
+        if not isinstance(success, bool):
+            logger.warning("turnstile returned an unexpected response")
+            return False
+        return success

@@ -20,8 +20,6 @@ down_revision: str | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-TABLES = ("orders", "order_recordings", "jobs", "order_events")
-
 
 def upgrade() -> None:
     op.create_table(
@@ -147,8 +145,10 @@ def upgrade() -> None:
     op.create_index("ix_order_events_order_id_at", "order_events", ["order_id", "at"])
     op.create_index("ix_order_events_event_at", "order_events", ["event", "at"])
 
-    for table in TABLES:
-        op.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE orders ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE order_recordings ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE jobs ENABLE ROW LEVEL SECURITY")
+    op.execute("ALTER TABLE order_events ENABLE ROW LEVEL SECURITY")
 
     # Keep updated_at honest even for writes that bypass the ORM (workers, SQL console).
     op.execute(

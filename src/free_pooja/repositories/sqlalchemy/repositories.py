@@ -6,12 +6,20 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from free_pooja.db.tables import JobRow, OrderEventRow, OrderRecordingRow, OrderRow
+from free_pooja.db.tables import (
+    JobRow,
+    OrderEventRow,
+    OrderRecordingRow,
+    OrderRow,
+    StorageCleanupRow,
+)
 from free_pooja.domain.enums import JobStage, JobStatus
+from free_pooja.domain.errors import DuplicateIdempotencyKeyError, ShortCodeTakenError
 from free_pooja.domain.models import Job, Order, OrderEvent, Recording
 from free_pooja.repositories.sqlalchemy.mappers import (
     order_to_row,
@@ -25,8 +33,32 @@ class SqlOrderRepository:
         self._session = session
 
     async def add(self, order: Order) -> None:
-        self._session.add(order_to_row(order))
-        await self._session.flush()
+        # A savepoint, so a unique violation leaves the outer transaction usable and the
+        # service can retry with another short code.
+        try:
+            async with self._session.begin_nested():
+                self._session.add(order_to_row(order))
+                await self._session.flush()
+        except IntegrityError as exc:
+            constraint = _violated_constraint(exc)
+            if constraint == "uq_orders_short_code":
+                raise ShortCodeTakenError(order.short_code) from exc
+            if constraint == "uq_orders_idempotency_key_hash":
+                raise DuplicateIdempotencyKeyError() from exc
+            raise
+
+    async def lock_ip_quota(self, ip_hash: str) -> None:
+        # Transaction-scoped advisory lock keyed on the IP hash: concurrent creates from
+        # one IP count and insert one after another, so the hourly cap holds.
+        await self._session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"orders-per-ip:{ip_hash}"},
+        )
+
+    async def get_by_idempotency_key(self, key_hash: str) -> Order | None:
+        stmt = select(OrderRow).where(OrderRow.idempotency_key_hash == key_hash).with_for_update()
+        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        return row_to_order(row) if row else None
 
     async def get(self, order_id: uuid.UUID) -> Order | None:
         row = await self._session.get(OrderRow, order_id)
@@ -44,10 +76,6 @@ class SqlOrderRepository:
             raise LookupError(f"order {order.id} does not exist")
         order_to_row(order, row)
         await self._session.flush()
-
-    async def short_code_exists(self, short_code: str) -> bool:
-        stmt = select(exists().where(OrderRow.short_code == short_code))
-        return bool((await self._session.execute(stmt)).scalar())
 
     async def count_created_by_ip_since(self, ip_hash: str, since: datetime) -> int:
         stmt = select(func.count()).where(OrderRow.ip_hash == ip_hash, OrderRow.created_at >= since)
@@ -139,16 +167,56 @@ class SqlEventRepository:
     async def add_many(self, events: list[OrderEvent]) -> None:
         if not events:
             return
-        self._session.add_all(
-            [
-                OrderEventRow(
-                    order_id=e.order_id,
-                    session_id=e.session_id,
-                    event=e.name,
-                    detail=e.detail,
-                    **({"at": e.at} if e.at else {}),
-                )
-                for e in events
-            ]
+        rows: list[dict[str, Any]] = [
+            {
+                "order_id": e.order_id,
+                "session_id": e.session_id,
+                "event": e.name,
+                "detail": e.detail,
+                "at": e.at if e.at is not None else func.now(),
+                "client_event_id": e.client_event_id,
+                "ip_hash": e.ip_hash,
+            }
+            for e in events
+        ]
+        # Events already stored under the same client_event_id (a retried batch) are skipped.
+        stmt = (
+            insert(OrderEventRow)
+            .values(rows)
+            .on_conflict_do_nothing(index_elements=[OrderEventRow.client_event_id])
         )
-        await self._session.flush()
+        await self._session.execute(stmt)
+
+    async def count_anonymous_by_ip_since(self, ip_hash: str, since: datetime) -> int:
+        stmt = select(func.count()).where(
+            OrderEventRow.ip_hash == ip_hash,
+            OrderEventRow.order_id.is_(None),
+            OrderEventRow.received_at >= since,
+        )
+        return int((await self._session.execute(stmt)).scalar_one())
+
+
+class SqlStorageCleanupQueue:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def add(self, key: str) -> None:
+        stmt = insert(StorageCleanupRow).values(storage_key=key).on_conflict_do_nothing()
+        await self._session.execute(stmt)
+
+    async def remove(self, key: str) -> None:
+        await self._session.execute(
+            delete(StorageCleanupRow).where(StorageCleanupRow.storage_key == key)
+        )
+
+
+def _violated_constraint(exc: IntegrityError) -> str | None:
+    diag = getattr(exc.orig, "diag", None)
+    name = getattr(diag, "constraint_name", None)
+    if isinstance(name, str):
+        return name
+    message = str(exc.orig)
+    for candidate in ("uq_orders_short_code", "uq_orders_idempotency_key_hash"):
+        if candidate in message:
+            return candidate
+    return None

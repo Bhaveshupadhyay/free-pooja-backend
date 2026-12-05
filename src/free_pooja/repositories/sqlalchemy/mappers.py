@@ -42,6 +42,7 @@ def order_to_row(order: Order, row: OrderRow | None = None) -> OrderRow:
     row.asset_version = order.asset_version
     row.ip_hash = order.ip_hash
     row.session_id = order.session_id
+    row.idempotency_key_hash = order.idempotency_key_hash
     row.dakshina_tap = order.dakshina_tap.value if order.dakshina_tap else None
     row.dakshina_paid_claimed = order.dakshina_paid_claimed
     row.wa_message_at = order.wa_message_at
@@ -81,6 +82,7 @@ def row_to_order(row: OrderRow) -> Order:
         asset_version=row.asset_version,
         ip_hash=row.ip_hash,
         session_id=row.session_id,
+        idempotency_key_hash=row.idempotency_key_hash,
         dakshina_tap=DakshinaChoice(row.dakshina_tap) if row.dakshina_tap else None,
         dakshina_paid_claimed=row.dakshina_paid_claimed,
         wa_message_at=row.wa_message_at,

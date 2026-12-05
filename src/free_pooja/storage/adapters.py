@@ -44,6 +44,7 @@ class SupabaseStorage:
 
     def __init__(self, client: httpx.AsyncClient, base_url: str, service_key: str, bucket: str):
         self._client = client
+        # Upload: POST {bucket_url}/{key}. Delete: DELETE {bucket_url} {"prefixes": [key]}.
         self._base = f"{base_url.rstrip('/')}/storage/v1/object/{bucket}"
         self._headers = {"Authorization": f"Bearer {service_key}", "apikey": service_key}
 
@@ -67,10 +68,14 @@ class SupabaseStorage:
 
     async def delete(self, key: str) -> None:
         try:
-            response = await self._client.delete(self._url(key), headers=self._headers)
+            response = await self._client.request(
+                "DELETE", self._base, json={"prefixes": [key]}, headers=self._headers
+            )
         except httpx.HTTPError as exc:
             raise StorageError("Could not reach object storage.") from exc
-        if response.status_code >= 400 and response.status_code != 404:
+        # A key that's already gone is not an error: the bucket endpoint returns 200 with
+        # an empty list. Any 4xx/5xx (including a missing bucket) is.
+        if response.status_code >= 400:
             raise StorageError(
                 "Could not delete the object.", details={"status": response.status_code}
             )

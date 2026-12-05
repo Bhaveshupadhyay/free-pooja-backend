@@ -7,11 +7,19 @@ from __future__ import annotations
 
 from enum import StrEnum
 from functools import lru_cache
+from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Self
+from urllib.parse import urlsplit
 
-from pydantic import Field, PostgresDsn, SecretStr, field_validator
+from pydantic import Field, PostgresDsn, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from free_pooja.domain.enums import DakshinaChoice
+
+_DEV_HASH_SALT = "dev-only-change-me"
+_MIN_HASH_SALT_LENGTH = 32
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
 
 class Environment(StrEnum):
@@ -41,12 +49,17 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_json: bool = False
     api_prefix: str = "/api/v1"
+    # Local dev defaults. Production must set the website's origin(s) explicitly.
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
-    # Header carrying the real client IP when behind a proxy/CDN (e.g. "cf-connecting-ip").
-    # Leave empty to use the socket peer address (set uvicorn --forwarded-allow-ips instead).
+    # Header carrying the real client IP when behind a proxy/CDN (e.g. "cf-connecting-ip"
+    # or "x-forwarded-for"). It is believed only when the socket peer is in
+    # TRUSTED_PROXIES; otherwise the peer address itself is the client IP.
     client_ip_header: str = ""
+    trusted_proxies: Annotated[list[IPv4Network | IPv6Network], NoDecode] = Field(
+        default_factory=list
+    )
 
     # --- Database (Supabase Postgres) -------------------------------------------------------
     # postgresql+psycopg://USER:PASSWORD@HOST:PORT/postgres
@@ -60,9 +73,12 @@ class Settings(BaseSettings):
 
     # --- Secrets ----------------------------------------------------------------------------
     # Salt for hashing IPs (and later phone numbers). Must be stable across deploys.
-    hash_salt: SecretStr = SecretStr("dev-only-change-me")
+    # Production refuses to start with the default or a short value.
+    hash_salt: SecretStr = SecretStr(_DEV_HASH_SALT)
 
     # --- Object storage for voice clips -----------------------------------------------------
+    # "local" writes to the container's disk, which is lost when the container is
+    # replaced; production must use "supabase" (or another shared store).
     storage_backend: StorageBackend = StorageBackend.LOCAL
     local_storage_dir: Path = Path("./.data/storage")
     supabase_url: str = ""
@@ -85,6 +101,7 @@ class Settings(BaseSettings):
 
     # --- Abuse protection (design 7.2) ------------------------------------------------------
     max_orders_per_ip_per_hour: int = 5
+    max_anonymous_events_per_ip_per_hour: int = 300
     turnstile_secret_key: SecretStr = SecretStr("")
     turnstile_site_key: str = ""
 
@@ -110,6 +127,48 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [int(item) for item in value.split(",") if item.strip()]
         return value
+
+    @field_validator("trusted_proxies", mode="before")
+    @classmethod
+    def _split_networks(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [ip_network(item.strip()) for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("dakshina_amounts")
+    @classmethod
+    def _amounts_are_choices(cls, value: list[int]) -> list[int]:
+        # GET /config advertises these and POST /orders/{id}/dakshina must accept them.
+        accepted = {choice.value for choice in DakshinaChoice}
+        unknown = [amount for amount in value if str(amount) not in accepted]
+        if unknown:
+            raise ValueError(
+                f"amounts {unknown} have no DakshinaChoice; add them to the enum first"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _production_is_configured(self) -> Self:
+        if not self.is_production:
+            return self
+        problems: list[str] = []
+        salt = self.hash_salt.get_secret_value()
+        if salt == _DEV_HASH_SALT or len(salt) < _MIN_HASH_SALT_LENGTH:
+            problems.append(
+                f"HASH_SALT must be a random secret of at least {_MIN_HASH_SALT_LENGTH} "
+                "characters (e.g. `openssl rand -hex 32`)"
+            )
+        if not self.cors_origins or any(
+            (urlsplit(origin).hostname or "") in _LOCAL_HOSTS for origin in self.cors_origins
+        ):
+            problems.append("CORS_ORIGINS must list the website's public origin(s)")
+        if self.storage_backend is StorageBackend.LOCAL:
+            problems.append(
+                "STORAGE_BACKEND=local keeps clips on the container's disk; use supabase"
+            )
+        if problems:
+            raise ValueError("invalid production settings: " + "; ".join(problems))
+        return self
 
     @property
     def is_production(self) -> bool:

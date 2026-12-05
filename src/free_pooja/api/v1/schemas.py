@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from free_pooja.domain.enums import (
     DakshinaChoice,
@@ -96,7 +96,8 @@ class CreateOrderResponse(OrderResponse):
 
 
 class StartSankalpRequest(ApiModel):
-    mode: OrderMode = OrderMode.VOICE
+    # Omit on resume to keep the mode chosen at the first start (voice if never chosen).
+    mode: OrderMode | None = None
 
 
 class RecordingResponse(BaseModel):
@@ -123,7 +124,10 @@ class DakshinaResponse(BaseModel):
 class EventIn(ApiModel):
     name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_.:-]{0,63}$")]
     detail: dict[str, Any] = Field(default_factory=dict)
-    at: datetime | None = None
+    # Must carry a timezone offset (e.g. "2026-12-05T12:00:00+05:30" or "...Z").
+    at: AwareDatetime | None = None
+    # Random per event (crypto.randomUUID()); a retried batch is stored once.
+    id: uuid.UUID | None = None
 
     @field_validator("detail")
     @classmethod

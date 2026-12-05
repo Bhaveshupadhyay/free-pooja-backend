@@ -52,3 +52,11 @@ class UnsupportedMediaTypeError(DomainError):
 
 class StorageError(DomainError):
     code = "storage_error"
+
+
+class ShortCodeTakenError(Exception):
+    """Raised by OrderRepository.add when another order won the race for the short code."""
+
+
+class DuplicateIdempotencyKeyError(Exception):
+    """Raised by OrderRepository.add when a concurrent request used the same Idempotency-Key."""

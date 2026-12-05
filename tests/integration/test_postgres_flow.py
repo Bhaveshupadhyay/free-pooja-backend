@@ -8,9 +8,11 @@ The schema is migrated with Alembic first. Never point this at production.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -51,8 +53,9 @@ async def client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
 
 
 async def test_flow_persists_order_recordings_job_and_events(
-    client: httpx.AsyncClient, order_payload: dict[str, object]
+    client: httpx.AsyncClient, order_payload: dict[str, object], tmp_path: Path
 ) -> None:
+    event_id = uuid.uuid4()
     assert (await client.get("/readyz")).status_code == 200
 
     res = await client.post(f"{API}/orders", json=order_payload)
@@ -63,13 +66,34 @@ async def test_flow_persists_order_recordings_job_and_events(
     assert (
         await client.post(f"{API}/orders/{order_id}/start", headers=headers, json={})
     ).is_success
-    for slot in ["city", "gotra", "parent", "name", "family", "family"]:  # re-record family
+    uploads = [(slot, b"fake-aac") for slot in ["city", "gotra", "parent", "name", "family"]]
+    uploads.append(("family", b"family-second-take-webm"))  # re-record in another format
+    for slot, content in uploads:
+        mime = "audio/webm" if content.endswith(b"webm") else "audio/mp4"
         res = await client.put(
             f"{API}/orders/{order_id}/recordings/{slot}",
             headers=headers,
-            files={"file": ("a.m4a", b"fake-aac", "audio/mp4")},
+            files={"file": ("a", content, mime)},
         )
         assert res.status_code == 200, res.text
+
+    res = await client.post(
+        f"{API}/events",
+        json={
+            "session_id": "sess_12345678",
+            "events": [
+                {"name": "landing", "detail": {"ref": "qr"}, "id": str(event_id)},
+                {"name": "mic_allowed", "at": "2026-12-05T12:00:00+05:30"},
+            ],
+        },
+    )
+    assert res.status_code == 202
+    # A retried batch: the event with an id is not stored again.
+    res = await client.post(
+        f"{API}/events",
+        json={"session_id": "sess_12345678", "events": [{"name": "landing", "id": str(event_id)}]},
+    )
+    assert res.status_code == 202
 
     res = await client.post(f"{API}/orders/{order_id}/complete", headers=headers)
     assert res.json()["status"] == "confirmed"
@@ -95,6 +119,38 @@ async def test_flow_persists_order_recordings_job_and_events(
             )
         ).scalar_one()
         assert slots == 5
+        family_key, family_mime, family_size = (
+            await session.execute(
+                text(
+                    "SELECT storage_key, mime, size_bytes FROM order_recordings "
+                    "WHERE order_id = :id AND slot = 'family'"
+                ),
+                {"id": order_id},
+            )
+        ).one()
+        # The row and the stored bytes describe the second take; the first is deleted.
+        assert family_mime == "audio/webm"
+        assert family_size == len(b"family-second-take-webm")
+        assert (tmp_path / family_key).read_bytes() == b"family-second-take-webm"
+        family_files = list((tmp_path / f"orders/{order_id}/raw").glob("family-*"))
+        assert [f.name for f in family_files] == [Path(family_key).name]
+        pending_cleanup = (
+            await session.execute(text("SELECT count(*) FROM storage_cleanup"))
+        ).scalar_one()
+        assert pending_cleanup == 0
+        anonymous = (
+            await session.execute(
+                text(
+                    "SELECT event, detail, client_event_id FROM order_events "
+                    "WHERE order_id IS NULL AND session_id = 'sess_12345678' ORDER BY id"
+                )
+            )
+        ).all()
+        assert [(e, d) for e, d, _ in anonymous] == [
+            ("landing", {"ref": "qr", "source": "web"}),
+            ("mic_allowed", {"source": "web"}),
+        ]
+        assert anonymous[0][2] == event_id
         events = (
             (
                 await session.execute(
@@ -114,3 +170,45 @@ async def test_flow_persists_order_recordings_job_and_events(
             )
         ).scalar_one()
         assert dakshina == "later"
+
+
+async def test_concurrent_creates_respect_ip_cap(
+    tmp_path: Path, order_payload: dict[str, object]
+) -> None:
+    settings = Settings(
+        environment=Environment.TEST,
+        database_url=DB_URL,
+        local_storage_dir=tmp_path,
+        max_orders_per_ip_per_hour=3,
+        _env_file=None,
+    )
+    app = create_app(settings, container_factory=build_container)
+    async with app.router.lifespan_context(app):
+        # A fresh client address, so earlier tests' orders don't count.
+        transport = httpx.ASGITransport(app=app, client=(f"192.0.2.{os.getpid() % 250}", 1))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            results = await asyncio.gather(
+                *(c.post(f"{API}/orders", json=order_payload) for _ in range(8))
+            )
+    codes = sorted(r.status_code for r in results)
+    assert codes == [201, 201, 201, 429, 429, 429, 429, 429]
+
+
+async def test_short_code_collision_retries_and_idempotent_create(
+    client: httpx.AsyncClient, order_payload: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = await client.post(f"{API}/orders", json=order_payload)
+    taken = first.json()["short_code"]
+    codes = iter([taken, "ZZZZZ9"])
+    monkeypatch.setattr("free_pooja.services.orders.generate_short_code", lambda: next(codes))
+    res = await client.post(f"{API}/orders", json=order_payload)
+    assert res.status_code == 201, res.text
+    assert res.json()["short_code"] == "ZZZZZ9"
+    monkeypatch.undo()
+
+    key = {"Idempotency-Key": f"submit_{uuid.uuid4().hex}"}
+    results = await asyncio.gather(
+        *(client.post(f"{API}/orders", json=order_payload, headers=key) for _ in range(3))
+    )
+    assert {r.status_code for r in results} == {201}
+    assert len({r.json()["id"] for r in results}) == 1

@@ -26,13 +26,13 @@ make dev                      # http://localhost:8000/docs
 | Method | Path | What |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/config` | Public settings for the site (WhatsApp number, UPI payee, dakshina amounts, Turnstile site key) |
-| `POST` | `/api/v1/orders` | The tap-only form (`gender`, `place_form`, `intention`, `has_family`) → draft order. Returns `access_token` **once** |
+| `POST` | `/api/v1/orders` | The tap-only form (`gender`, `place_form`, `intention`, `has_family`) → draft order. Returns `access_token`. Send a random `Idempotency-Key` header so a retry returns the same order (with a fresh token) |
 | `GET` | `/api/v1/orders/{id}` | Status, required / uploaded / missing slots |
-| `POST` | `/api/v1/orders/{id}/start` | Sankalp started (`mode`: `voice` or `read_along`). Idempotent, also used to resume |
+| `POST` | `/api/v1/orders/{id}/start` | Sankalp started (`mode`: `voice` or `read_along`). Idempotent, also used to resume: omit `mode` to keep the first one; a different mode is a `409` |
 | `PUT` | `/api/v1/orders/{id}/recordings/{slot}` | Multipart voice clip for a stop (`repeat_1..3`, `city`, `gotra`, `parent`, `name`, `family`). Re-uploading replaces it |
 | `POST` | `/api/v1/orders/{id}/complete` | All required slots uploaded → `confirmed` + `assemble` job. Idempotent |
 | `POST` | `/api/v1/orders/{id}/dakshina` | Chip tapped / "बाद में" / "दक्षिणा दे दी" (honour system) |
-| `POST` | `/api/v1/events` | Funnel events (design 0.10) |
+| `POST` | `/api/v1/events` | Funnel events (design 0.10). Give each event a random `id` so a retried batch is stored once; `at` needs a timezone offset. Events without an order are capped per IP and hour |
 | `GET` | `/healthz`, `/readyz` | Liveness, readiness (checks the DB) |
 
 Order calls need the `X-Order-Token` header. A wrong token gets the same `404` as a missing
@@ -89,6 +89,20 @@ database.
    `recordings`, then set `STORAGE_BACKEND=supabase`, `SUPABASE_URL` and
    `SUPABASE_SERVICE_ROLE_KEY` (server-side only, never in the website).
 
+## Deploying
+
+* `ENVIRONMENT=production` refuses to start unless `HASH_SALT` is a random secret (32+
+  characters), `CORS_ORIGINS` lists the website's public origin, and
+  `STORAGE_BACKEND=supabase` (a container's own disk is lost when it is replaced).
+* **Client IP.** Rate limits are keyed on the client IP. Uvicorn runs with
+  `--no-proxy-headers`, so a caller can't pick its address with `X-Forwarded-For`. Behind
+  a proxy or CDN, set `CLIENT_IP_HEADER` (e.g. `cf-connecting-ip`) and `TRUSTED_PROXIES`
+  to the proxy's addresses/CIDRs; the header is read only on connections from those
+  addresses, and the proxy must overwrite it. Don't expose port 8000 to other networks.
+* **Body size.** Bodies over `MAX_UPLOAD_BYTES` + 64 KB are refused before parsing. Set
+  the same cap in the reverse proxy (e.g. nginx `client_max_body_size 3m`) so oversized
+  uploads are dropped at the edge.
+
 ## Development
 
 ```bash
@@ -103,10 +117,13 @@ database.
 ## Where the user's voice goes
 
 Each stop's clip is uploaded as soon as the user finishes speaking, and stored at
-`orders/{order_id}/raw/{slot}.webm|.m4a` in object storage (Supabase Storage bucket
+`orders/{order_id}/raw/{slot}-{upload_id}.webm|.m4a` in object storage (a new key per
+upload, so a re-recording never overwrites the clip a committed row points to) (Supabase Storage bucket
 `recordings` in production, `./.data/storage` locally). The `order_recordings` table has
 one row per slot (`city`, `gotra`, `parent`, `name`, `family`, `repeat_1..3`) with its
-`storage_key`, MIME type and duration. A worker gets an order's clips with:
+`storage_key`, MIME type and duration. A replaced clip's key goes into the
+`storage_cleanup` table in the same transaction and is deleted right after; if that delete
+fails, the key stays there for a later sweep. A worker gets an order's clips with:
 
 ```sql
 SELECT slot, storage_key, mime FROM order_recordings WHERE order_id = $1;

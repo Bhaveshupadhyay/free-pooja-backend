@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, status
 
-from free_pooja.api.deps import EventServiceDep, OptionalOrderToken, SettingsDep
+from free_pooja.api.deps import (
+    ClientContextDep,
+    EventServiceDep,
+    OptionalOrderToken,
+    SettingsDep,
+)
 from free_pooja.api.v1.schemas import (
     PublicConfigResponse,
     TrackEventsRequest,
@@ -33,12 +38,16 @@ async def public_config(settings: SettingsDep) -> PublicConfigResponse:
     summary="Funnel events (landing, mic allowed, stop reached, wa.me opened...)",
 )
 async def track_events(
-    body: TrackEventsRequest, service: EventServiceDep, token: OptionalOrderToken = None
+    body: TrackEventsRequest,
+    service: EventServiceDep,
+    client: ClientContextDep,
+    token: OptionalOrderToken = None,
 ) -> TrackEventsResponse:
     accepted = await service.track(
-        [ClientEvent(name=e.name, detail=e.detail, at=e.at) for e in body.events],
+        [ClientEvent(name=e.name, detail=e.detail, at=e.at, id=e.id) for e in body.events],
         session_id=body.session_id,
         order_id=body.order_id,
         token=token,
+        client_ip=client.ip,
     )
     return TrackEventsResponse(accepted=accepted)

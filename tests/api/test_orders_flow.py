@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 import httpx
+import pytest
 
 from free_pooja.container import Container
+from free_pooja.core.config import Settings
 from free_pooja.domain.enums import JobStage
+from free_pooja.main import create_app
 from free_pooja.repositories.memory import InMemoryUnitOfWorkFactory
+from free_pooja.services.orders import OrderService
 from free_pooja.storage.adapters import InMemoryStorage
 
 API = "/api/v1"
@@ -59,7 +65,8 @@ async def test_full_voice_flow_confirms_and_queues_assembly(
     for slot in ["repeat_1", "city", "gotra", "parent", "name", "family"]:
         res = await _upload(client, order_id, headers, slot)
         assert res.status_code == 200, res.text
-    assert f"orders/{order_id}/raw/name.webm" in storage.objects
+    name_keys = [k for k in storage.objects if k.startswith(f"orders/{order_id}/raw/name-")]
+    assert len(name_keys) == 1 and name_keys[0].endswith(".webm")
 
     res = await client.post(f"{API}/orders/{order_id}/complete", headers=headers)
     assert res.status_code == 200
@@ -148,7 +155,7 @@ async def test_upload_validation(
 
 
 async def test_dakshina_and_events(
-    client: httpx.AsyncClient, order_payload: dict[str, object]
+    client: httpx.AsyncClient, order_payload: dict[str, object], container: Container
 ) -> None:
     order_id, headers = await _create(client, order_payload)
     res = await client.post(
@@ -167,6 +174,15 @@ async def test_dakshina_and_events(
     )
     assert res.status_code == 202
     assert res.json() == {"accepted": 2}
+    uow_factory = container.uow_factory
+    assert isinstance(uow_factory, InMemoryUnitOfWorkFactory)
+    stored = [
+        (e.name, e.detail, e.session_id) for e in uow_factory.store.events if e.order_id is None
+    ]
+    assert stored == [
+        ("landing", {"source": "web"}, "sess_12345678"),
+        ("mic_allowed", {"source": "web"}, "sess_12345678"),
+    ]
 
     # Attaching events to an order requires its token.
     res = await client.post(
@@ -188,3 +204,188 @@ async def test_public_config_and_health(client: httpx.AsyncClient) -> None:
     res = await client.get("/readyz")
     assert res.status_code == 200
     assert res.headers["x-request-id"]
+
+
+async def test_rerecording_replaces_clip_and_cleans_up_old_one(
+    client: httpx.AsyncClient,
+    order_payload: dict[str, object],
+    container: Container,
+    storage: InMemoryStorage,
+) -> None:
+    order_id, headers = await _create(client, order_payload)
+    await client.post(f"{API}/orders/{order_id}/start", headers=headers, json={})
+    for content in (b"first-take", b"second-take"):
+        res = await client.put(
+            f"{API}/orders/{order_id}/recordings/name",
+            headers=headers,
+            files={"file": ("n.webm", content, "audio/webm")},
+        )
+        assert res.status_code == 200, res.text
+
+    uow_factory = container.uow_factory
+    assert isinstance(uow_factory, InMemoryUnitOfWorkFactory)
+    (recording,) = [r for r in uow_factory.store.recordings.values() if r.slot.value == "name"]
+    # The row points at the second take, the first object is gone, nothing is left queued.
+    assert storage.objects[recording.storage_key][0] == b"second-take"
+    assert [k for k in storage.objects if "/raw/name-" in k] == [recording.storage_key]
+    assert uow_factory.store.storage_cleanup == set()
+
+
+async def test_rejected_upload_keeps_committed_clip(
+    client: httpx.AsyncClient,
+    order_payload: dict[str, object],
+    container: Container,
+    storage: InMemoryStorage,
+) -> None:
+    order_id, headers = await _create(client, {**order_payload, "has_family": False})
+    await client.post(f"{API}/orders/{order_id}/start", headers=headers, json={})
+    for slot in ["city", "gotra", "parent", "name"]:
+        assert (await _upload(client, order_id, headers, slot)).status_code == 200
+    before = dict(storage.objects)
+    assert (await client.post(f"{API}/orders/{order_id}/complete", headers=headers)).is_success
+
+    res = await _upload(client, order_id, headers, "name")
+    assert res.status_code == 409
+    assert storage.objects == before
+
+
+async def test_resume_keeps_mode_and_rejects_switch(
+    client: httpx.AsyncClient, order_payload: dict[str, object]
+) -> None:
+    order_id, headers = await _create(client, order_payload)
+    res = await client.post(
+        f"{API}/orders/{order_id}/start", headers=headers, json={"mode": "read_along"}
+    )
+    assert res.json()["mode"] == "read_along"
+    res = await client.post(f"{API}/orders/{order_id}/start", headers=headers, json={})
+    assert res.status_code == 200
+    assert res.json()["mode"] == "read_along"
+    res = await client.post(
+        f"{API}/orders/{order_id}/start", headers=headers, json={"mode": "voice"}
+    )
+    assert res.status_code == 409
+
+
+async def test_short_token_gets_404_not_422(
+    client: httpx.AsyncClient, order_payload: dict[str, object]
+) -> None:
+    order_id, _ = await _create(client, order_payload)
+    res = await client.get(f"{API}/orders/{order_id}", headers={"X-Order-Token": "short"})
+    assert res.status_code == 404
+
+
+async def test_idempotent_create_returns_same_order(
+    client: httpx.AsyncClient, order_payload: dict[str, object]
+) -> None:
+    key = {"Idempotency-Key": "submit_0123456789abcdef"}
+    first = await client.post(f"{API}/orders", json=order_payload, headers=key)
+    retry = await client.post(f"{API}/orders", json=order_payload, headers=key)
+    assert first.status_code == retry.status_code == 201
+    assert first.json()["id"] == retry.json()["id"]
+    order_id = retry.json()["id"]
+    # The retry's token works; the lost response's token no longer does.
+    new = {"X-Order-Token": retry.json()["access_token"]}
+    old = {"X-Order-Token": first.json()["access_token"]}
+    assert (await client.get(f"{API}/orders/{order_id}", headers=new)).status_code == 200
+    assert (await client.get(f"{API}/orders/{order_id}", headers=old)).status_code == 404
+
+
+async def test_retried_event_batch_is_stored_once(
+    client: httpx.AsyncClient, container: Container
+) -> None:
+    body = {
+        "session_id": "sess_12345678",
+        "events": [
+            {"name": "landing", "id": "6f1c2a4e-9b1d-4c33-9a59-0d6a3d4f8e21"},
+            {"name": "mic_allowed", "id": "0b5e8d0a-3c3f-4a51-8a0e-5d4b0d1b7c11"},
+        ],
+    }
+    for _ in range(2):
+        assert (await client.post(f"{API}/events", json=body)).status_code == 202
+    uow_factory = container.uow_factory
+    assert isinstance(uow_factory, InMemoryUnitOfWorkFactory)
+    assert [e.name for e in uow_factory.store.events] == ["landing", "mic_allowed"]
+
+
+async def test_naive_event_timestamp_is_rejected(client: httpx.AsyncClient) -> None:
+    body = {
+        "session_id": "sess_12345678",
+        "events": [{"name": "landing", "at": "2026-12-05T12:00:00"}],
+    }
+    assert (await client.post(f"{API}/events", json=body)).status_code == 422
+    body["events"] = [{"name": "landing", "at": "2026-12-05T12:00:00+05:30"}]
+    assert (await client.post(f"{API}/events", json=body)).status_code == 202
+
+
+async def test_anonymous_events_are_capped_per_ip(settings: Settings, container: Container) -> None:
+    capped = settings.model_copy(update={"max_anonymous_events_per_ip_per_hour": 3})
+    container.settings = capped
+    app = create_app(capped, container_factory=lambda _: container)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            body = {"session_id": "sess_12345678", "events": [{"name": "landing"}] * 2}
+            assert (await c.post(f"{API}/events", json=body)).status_code == 202
+            res = await c.post(f"{API}/events", json=body)
+            assert res.status_code == 429
+
+
+async def test_oversized_body_is_refused_before_parsing(
+    client: httpx.AsyncClient, order_payload: dict[str, object], settings: Settings
+) -> None:
+    order_id, headers = await _create(client, order_payload)
+    big = b"x" * (settings.max_upload_bytes + 128 * 1024)
+    res = await client.put(
+        f"{API}/orders/{order_id}/recordings/name",
+        headers=headers,
+        files={"file": ("n.webm", big, "audio/webm")},
+    )
+    assert res.status_code == 413
+    assert res.json()["error"]["code"] == "payload_too_large"
+
+
+async def test_streamed_oversized_body_is_refused(
+    client: httpx.AsyncClient, order_payload: dict[str, object], settings: Settings
+) -> None:
+    order_id, headers = await _create(client, order_payload)
+    chunk = b"x" * 65536
+    count = settings.max_upload_bytes // len(chunk) + 4
+
+    async def body() -> AsyncIterator[bytes]:
+        # Chunked (no Content-Length): only the byte count can stop it.
+        yield (
+            b"--xyz\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="n.webm"\r\n'
+            b"Content-Type: audio/webm\r\n\r\n"
+        )
+        for _ in range(count):
+            yield chunk
+        yield b"\r\n--xyz--\r\n"
+
+    res = await client.put(
+        f"{API}/orders/{order_id}/recordings/name",
+        headers={**headers, "Content-Type": "multipart/form-data; boundary=xyz"},
+        content=body(),
+    )
+    assert res.status_code == 413
+
+
+async def test_unhandled_error_has_cors_and_request_id(
+    client: httpx.AsyncClient,
+    container: Container,
+    order_payload: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def boom(*_: object, **__: object) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(OrderService, "create_order", boom)
+    res = await client.post(
+        f"{API}/orders",
+        json=order_payload,
+        headers={"Origin": "http://localhost:5173", "X-Request-ID": "req-123"},
+    )
+    assert res.status_code == 500
+    assert res.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert res.headers["x-request-id"] == "req-123"
+    assert res.json()["error"]["request_id"] == "req-123"

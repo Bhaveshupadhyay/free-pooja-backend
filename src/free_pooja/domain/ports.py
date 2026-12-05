@@ -19,11 +19,19 @@ from free_pooja.domain.models import Job, Order, OrderEvent, Recording
 
 
 class OrderRepository(Protocol):
-    async def add(self, order: Order) -> None: ...
+    async def add(self, order: Order) -> None:
+        """Insert. Raises ShortCodeTakenError / DuplicateIdempotencyKeyError on a unique
+        violation, leaving the transaction usable so the caller can retry."""
+        ...
+
+    async def lock_ip_quota(self, ip_hash: str) -> None:
+        """Serialise the per-IP count-and-insert until the transaction ends."""
+        ...
+
+    async def get_by_idempotency_key(self, key_hash: str) -> Order | None: ...
     async def get(self, order_id: uuid.UUID) -> Order | None: ...
     async def get_for_update(self, order_id: uuid.UUID) -> Order | None: ...
     async def save(self, order: Order) -> None: ...
-    async def short_code_exists(self, short_code: str) -> bool: ...
     async def count_created_by_ip_since(self, ip_hash: str, since: datetime) -> int: ...
 
 
@@ -40,7 +48,22 @@ class JobQueue(Protocol):
 
 
 class EventRepository(Protocol):
-    async def add_many(self, events: list[OrderEvent]) -> None: ...
+    async def add_many(self, events: list[OrderEvent]) -> None:
+        """Append. Events whose client_event_id is already stored are skipped."""
+        ...
+
+    async def count_anonymous_by_ip_since(self, ip_hash: str, since: datetime) -> int: ...
+
+
+class StorageCleanupQueue(Protocol):
+    """Object keys that no recording points to any more and must be deleted from storage.
+
+    The key is queued in the same transaction that drops the reference, so a failed or
+    interrupted delete is retried later instead of leaving personal audio behind.
+    """
+
+    async def add(self, key: str) -> None: ...
+    async def remove(self, key: str) -> None: ...
 
 
 class UnitOfWork(Protocol):
@@ -54,6 +77,8 @@ class UnitOfWork(Protocol):
     def jobs(self) -> JobQueue: ...
     @property
     def events(self) -> EventRepository: ...
+    @property
+    def storage_cleanup(self) -> StorageCleanupQueue: ...
 
     async def __aenter__(self) -> Self: ...
     async def __aexit__(
@@ -101,6 +126,7 @@ __all__ = [
     "ObjectStorage",
     "OrderRepository",
     "RecordingRepository",
+    "StorageCleanupQueue",
     "UnitOfWork",
     "UnitOfWorkFactory",
 ]

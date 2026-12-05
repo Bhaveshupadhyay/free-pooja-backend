@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 
 from free_pooja.core.security import generate_access_token, generate_short_code, hash_token
 from free_pooja.domain.enums import DakshinaChoice, JobStage, OrderMode, RecordingSlot
-from free_pooja.domain.errors import CaptchaFailedError, RateLimitedError
+from free_pooja.domain.errors import (
+    CaptchaFailedError,
+    DuplicateIdempotencyKeyError,
+    RateLimitedError,
+    ShortCodeTakenError,
+)
 from free_pooja.domain.models import DevoteeDetails, Job, Order, OrderEvent, Recording
 from free_pooja.domain.ports import (
     CaptchaVerifier,
@@ -73,8 +79,25 @@ class OrderService:
         self._policy = policy
 
     async def create_order(
-        self, details: DevoteeDetails, client: ClientContext, captcha_token: str | None
+        self,
+        details: DevoteeDetails,
+        client: ClientContext,
+        captcha_token: str | None,
+        idempotency_key: str | None = None,
     ) -> CreatedOrder:
+        """Create a draft order.
+
+        With an `idempotency_key`, a retry of a create that already committed (the
+        response was lost) returns that same order instead of a second one. Only its
+        token hash is stored, so the retry gets a fresh token and the old one stops
+        working; the client keeps whichever response it actually receives.
+        """
+        key_hash = hash_token(idempotency_key) if idempotency_key else None
+        if key_hash is not None:
+            existing = await self._reissue_for_retry(key_hash)
+            if existing is not None:
+                return existing
+
         if not await self._captcha.verify(captcha_token, client.ip):
             raise CaptchaFailedError("Please complete the verification and try again.")
 
@@ -82,45 +105,70 @@ class OrderService:
         ip_hash = self._hasher.hash(client.ip) if client.ip else None
         token = generate_access_token()
 
-        async with self._uow_factory() as uow:
-            if ip_hash is not None:
-                recent = await uow.orders.count_created_by_ip_since(
-                    ip_hash, now - timedelta(hours=1)
-                )
-                if recent >= self._policy.max_orders_per_ip_per_hour:
-                    raise RateLimitedError(
-                        "Too many pujas from this network. Please try again in an hour.",
-                        details={"retry_after_s": 3600},
+        try:
+            async with self._uow_factory() as uow:
+                if ip_hash is not None:
+                    # Serialise count-and-insert per IP so concurrent creates can't overshoot.
+                    await uow.orders.lock_ip_quota(ip_hash)
+                    recent = await uow.orders.count_created_by_ip_since(
+                        ip_hash, now - timedelta(hours=1)
                     )
+                    if recent >= self._policy.max_orders_per_ip_per_hour:
+                        raise RateLimitedError(
+                            "Too many pujas from this network. Please try again in an hour.",
+                            details={"retry_after_s": 3600},
+                        )
 
-            order = Order(
-                id=uuid.uuid4(),
-                short_code=await self._unique_short_code(uow.orders),
-                access_token_hash=hash_token(token),
-                details=details,
-                asset_version=self._policy.asset_version,
-                ip_hash=ip_hash,
-                session_id=client.session_id,
-                created_at=now,
-                last_activity_at=now,
-            )
-            await uow.orders.add(order)
-            await uow.events.add_many(
-                [
-                    OrderEvent(
-                        name="order_created",
-                        order_id=order.id,
+                order = await self._insert_with_unique_code(
+                    uow.orders,
+                    lambda code: Order(
+                        id=uuid.uuid4(),
+                        short_code=code,
+                        access_token_hash=hash_token(token),
+                        details=details,
+                        asset_version=self._policy.asset_version,
+                        ip_hash=ip_hash,
                         session_id=client.session_id,
-                        detail={
-                            "intention": details.intention.value,
-                            "has_family": details.has_family,
-                        },
-                    )
-                ]
-            )
-            await uow.commit()
+                        idempotency_key_hash=key_hash,
+                        created_at=now,
+                        last_activity_at=now,
+                    ),
+                )
+                await uow.events.add_many(
+                    [
+                        OrderEvent(
+                            name="order_created",
+                            order_id=order.id,
+                            session_id=client.session_id,
+                            detail={
+                                "intention": details.intention.value,
+                                "has_family": details.has_family,
+                            },
+                        )
+                    ]
+                )
+                await uow.commit()
+        except DuplicateIdempotencyKeyError:
+            # A concurrent request with the same key committed first: return that order.
+            assert key_hash is not None
+            existing = await self._reissue_for_retry(key_hash)
+            if existing is None:
+                raise
+            return existing
 
         logger.info("order created", extra={"order_id": str(order.id)})
+        return CreatedOrder(order=order, access_token=token)
+
+    async def _reissue_for_retry(self, key_hash: str) -> CreatedOrder | None:
+        async with self._uow_factory() as uow:
+            order = await uow.orders.get_by_idempotency_key(key_hash)
+            if order is None:
+                return None
+            token = generate_access_token()
+            order.access_token_hash = hash_token(token)
+            await uow.orders.save(order)
+            await uow.commit()
+        logger.info("order create retried", extra={"order_id": str(order.id)})
         return CreatedOrder(order=order, access_token=token)
 
     async def get_order(self, order_id: uuid.UUID, token: str) -> OrderView:
@@ -129,7 +177,9 @@ class OrderService:
             recordings = await uow.recordings.list_for_order(order_id)
         return OrderView(order=order, recordings=recordings)
 
-    async def start_sankalp(self, order_id: uuid.UUID, token: str, mode: OrderMode) -> OrderView:
+    async def start_sankalp(
+        self, order_id: uuid.UUID, token: str, mode: OrderMode | None
+    ) -> OrderView:
         async with self._uow_factory() as uow:
             order = await load_authorized_order(uow, order_id, token, for_update=True)
             first_start = order.sankalp_started_at is None
@@ -139,7 +189,9 @@ class OrderService:
                 await uow.events.add_many(
                     [
                         OrderEvent(
-                            name="sankalp_started", order_id=order.id, detail={"mode": mode.value}
+                            name="sankalp_started",
+                            order_id=order.id,
+                            detail={"mode": order.mode.value},
                         )
                     ]
                 )
@@ -176,25 +228,32 @@ class OrderService:
     ) -> Order:
         async with self._uow_factory() as uow:
             order = await load_authorized_order(uow, order_id, token, for_update=True)
-            order.record_dakshina(choice, paid_claimed, self._clock.now())
+            changed = order.record_dakshina(choice, paid_claimed, self._clock.now())
             await uow.orders.save(order)
-            await uow.events.add_many(
-                [
-                    OrderEvent(
-                        name="dakshina_paid_claimed" if paid_claimed else "dakshina_tapped",
-                        order_id=order.id,
-                        detail={"choice": choice.value},
-                    )
-                ]
-            )
+            if changed:  # a retried request records no second event
+                await uow.events.add_many(
+                    [
+                        OrderEvent(
+                            name="dakshina_paid_claimed" if paid_claimed else "dakshina_tapped",
+                            order_id=order.id,
+                            detail={"choice": choice.value},
+                        )
+                    ]
+                )
             await uow.commit()
         return order
 
     @staticmethod
-    async def _unique_short_code(orders: OrderRepository) -> str:
-        # 31^6 ≈ 887M codes; a collision is rare and the unique index is the final guard.
+    async def _insert_with_unique_code(
+        orders: OrderRepository, build: Callable[[str], Order]
+    ) -> Order:
+        # 31^6 ≈ 887M codes, so a collision is rare. The unique index decides; on a lost
+        # race the insert is retried with a new code inside the same transaction.
         for _ in range(_SHORT_CODE_ATTEMPTS):
-            code = generate_short_code()
-            if not await orders.short_code_exists(code):
-                return code
+            order = build(generate_short_code())
+            try:
+                await orders.add(order)
+            except ShortCodeTakenError:
+                continue
+            return order
         raise RuntimeError("could not allocate a unique short code")

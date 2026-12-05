@@ -26,7 +26,7 @@ from free_pooja.domain.ports import (
 )
 from free_pooja.integrations.captcha import NoopCaptchaVerifier, TurnstileVerifier
 from free_pooja.repositories.sqlalchemy.unit_of_work import SqlAlchemyUnitOfWorkFactory
-from free_pooja.services.events import EventService
+from free_pooja.services.events import EventPolicy, EventService
 from free_pooja.services.orders import OrderPolicy, OrderService
 from free_pooja.services.recordings import RecordingService, UploadPolicy
 from free_pooja.storage.adapters import LocalFileStorage, SupabaseStorage
@@ -76,7 +76,16 @@ class Container:
         )
 
     def event_service(self) -> EventService:
-        return EventService(uow_factory=self.uow_factory, clock=self.clock)
+        return EventService(
+            uow_factory=self.uow_factory,
+            clock=self.clock,
+            hasher=self.hasher,
+            policy=EventPolicy(
+                max_anonymous_events_per_ip_per_hour=(
+                    self.settings.max_anonymous_events_per_ip_per_hour
+                ),
+            ),
+        )
 
     # --- Lifecycle ---------------------------------------------------------------------------
 

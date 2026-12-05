@@ -76,6 +76,8 @@ class Order:
     asset_version: int = 1
     ip_hash: str | None = None
     session_id: str | None = None
+    # SHA-256 of the client's Idempotency-Key, so a retried create returns this order.
+    idempotency_key_hash: str | None = None
     dakshina_tap: DakshinaChoice | None = None
     dakshina_paid_claimed: bool = False
     wa_message_at: datetime | None = None
@@ -95,14 +97,26 @@ class Order:
             return BASE_REQUIRED_SLOTS | {RecordingSlot.FAMILY}
         return BASE_REQUIRED_SLOTS
 
-    def start_sankalp(self, mode: OrderMode, now: datetime) -> None:
-        """draft -> recording. Repeating the call (resume after reload) is allowed."""
+    def start_sankalp(self, mode: OrderMode | None, now: datetime) -> None:
+        """draft -> recording. Repeating the call (resume after reload) is allowed.
+
+        The mode is fixed by the first start. A resume that omits it keeps the stored
+        mode; a resume that asks for a different one is rejected, because switching would
+        change which recordings the order needs.
+        """
         if self.status not in _RECORDABLE:
             raise InvalidStateError(
                 "The sankalp for this order has already finished.",
                 details={"status": self.status.value},
             )
-        self.mode = mode
+        if self.status is OrderStatus.RECORDING:
+            if mode is not None and mode is not self.mode:
+                raise InvalidStateError(
+                    "The sankalp was started in another mode.",
+                    details={"mode": self.mode.value},
+                )
+        else:
+            self.mode = mode or OrderMode.VOICE
         self.status = OrderStatus.RECORDING
         if self.sankalp_started_at is None:
             self.sankalp_started_at = now
@@ -136,10 +150,14 @@ class Order:
         self.touch(now)
         return True
 
-    def record_dakshina(self, choice: DakshinaChoice, paid_claimed: bool, now: datetime) -> None:
+    def record_dakshina(self, choice: DakshinaChoice, paid_claimed: bool, now: datetime) -> bool:
+        """Returns False when nothing changed (a retried request), so no event is written."""
+        paid = self.dakshina_paid_claimed or paid_claimed
+        changed = choice is not self.dakshina_tap or paid != self.dakshina_paid_claimed
         self.dakshina_tap = choice
-        self.dakshina_paid_claimed = self.dakshina_paid_claimed or paid_claimed
+        self.dakshina_paid_claimed = paid
         self.touch(now)
+        return changed
 
     def touch(self, now: datetime) -> None:
         self.last_activity_at = now
@@ -187,3 +205,7 @@ class OrderEvent:
     session_id: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
     at: datetime | None = None
+    # Client-chosen id for website events: a retried batch is not stored twice.
+    client_event_id: uuid.UUID | None = None
+    # Keyed hash of the sender's IP, for the anonymous-event volume limit.
+    ip_hash: str | None = None

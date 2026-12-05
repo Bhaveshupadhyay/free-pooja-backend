@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 
 from free_pooja.domain.enums import RecordingSlot
 from free_pooja.domain.errors import (
     PayloadTooLargeError,
+    StorageError,
     UnsupportedMediaTypeError,
     ValidationFailedError,
 )
@@ -26,6 +28,8 @@ _EXTENSIONS = {
 }
 _MAX_DURATION_S = 120.0
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class UploadPolicy:
@@ -38,8 +42,11 @@ def base_mime(content_type: str | None) -> str:
     return (content_type or "").split(";", 1)[0].strip().lower()
 
 
-def recording_key(order_id: uuid.UUID, slot: RecordingSlot, mime: str) -> str:
-    return f"orders/{order_id}/raw/{slot.value}{_EXTENSIONS.get(mime, '.bin')}"
+def recording_key(order_id: uuid.UUID, slot: RecordingSlot, mime: str, upload_id: uuid.UUID) -> str:
+    """Every upload gets its own key, so storing a new clip never overwrites the bytes a
+    committed recording row points to."""
+    ext = _EXTENSIONS.get(mime, ".bin")
+    return f"orders/{order_id}/raw/{slot.value}-{upload_id.hex}{ext}"
 
 
 class RecordingService:
@@ -82,13 +89,14 @@ class RecordingService:
         async with self._uow_factory() as uow:
             order = await load_authorized_order(uow, order_id, token)
             order.ensure_can_record()
-            previous = {r.slot: r for r in await uow.recordings.list_for_order(order_id)}
 
-        # 2) Store the bytes. The key is deterministic, so a retried upload overwrites.
-        key = recording_key(order_id, slot, mime)
+        # 2) Store the bytes under a key no other upload uses. Nothing points to it yet.
+        key = recording_key(order_id, slot, mime, uuid.uuid4())
         await self._storage.put(key, data, content_type or mime)
 
-        # 3) Record it, re-checking state under a row lock (the order may have completed meanwhile).
+        # 3) Publish it, re-checking state under a row lock (the order may have completed
+        #    meanwhile). The displaced clip is read under the same lock and queued for
+        #    deletion in the same transaction, so its cleanup survives a failed delete.
         recording = Recording(
             order_id=order_id,
             slot=slot,
@@ -98,25 +106,59 @@ class RecordingService:
             duration_s=duration_s,
             uploaded_at=self._clock.now(),
         )
-        async with self._uow_factory() as uow:
-            order = await load_authorized_order(uow, order_id, token, for_update=True)
-            order.ensure_can_record()
-            order.touch(self._clock.now())
-            await uow.orders.save(order)
-            await uow.recordings.upsert(recording)
-            await uow.events.add_many(
-                [
-                    OrderEvent(
-                        name="slot_uploaded",
-                        order_id=order_id,
-                        detail={"slot": slot.value, "bytes": len(data), "mime": mime},
-                    )
-                ]
-            )
-            await uow.commit()
+        committed = False
+        try:
+            async with self._uow_factory() as uow:
+                order = await load_authorized_order(uow, order_id, token, for_update=True)
+                order.ensure_can_record()
+                displaced = next(
+                    (
+                        r.storage_key
+                        for r in await uow.recordings.list_for_order(order_id)
+                        if r.slot is slot
+                    ),
+                    None,
+                )
+                order.touch(self._clock.now())
+                await uow.orders.save(order)
+                await uow.recordings.upsert(recording)
+                if displaced is not None:
+                    await uow.storage_cleanup.add(displaced)
+                await uow.events.add_many(
+                    [
+                        OrderEvent(
+                            name="slot_uploaded",
+                            order_id=order_id,
+                            detail={"slot": slot.value, "bytes": len(data), "mime": mime},
+                        )
+                    ]
+                )
+                await uow.commit()
+                committed = True
+        except BaseException:
+            if not committed:
+                # Never published: remove only this attempt's object. The committed
+                # clip, if any, is untouched.
+                await self._delete_quietly(key)
+            raise
 
-        # A re-recording in another container format leaves the old object behind.
-        old = previous.get(slot)
-        if old is not None and old.storage_key != key:
-            await self._storage.delete(old.storage_key)
+        if displaced is not None:
+            await self._clean_up(displaced)
         return recording
+
+    async def _clean_up(self, key: str) -> None:
+        """Best effort: the upload already succeeded. A failure leaves the key queued in
+        storage_cleanup for a later sweep instead of failing the request."""
+        try:
+            await self._storage.delete(key)
+            async with self._uow_factory() as uow:
+                await uow.storage_cleanup.remove(key)
+                await uow.commit()
+        except Exception:
+            logger.warning("replaced clip not deleted yet; left queued", exc_info=True)
+
+    async def _delete_quietly(self, key: str) -> None:
+        try:
+            await self._storage.delete(key)
+        except StorageError:
+            logger.warning("could not delete an unpublished clip", exc_info=True)

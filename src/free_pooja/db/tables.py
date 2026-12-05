@@ -76,6 +76,7 @@ class OrderRow(Base):
     asset_version: Mapped[int] = mapped_column(Integer, server_default="1")
     ip_hash: Mapped[str | None] = mapped_column(String(64))
     session_id: Mapped[str | None] = mapped_column(String(64))
+    idempotency_key_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
 
     # WhatsApp + delivery (filled in by later phases).
     phone_hash: Mapped[str | None] = mapped_column(String(64))
@@ -159,8 +160,21 @@ class OrderEventRow(Base):
     event: Mapped[str] = mapped_column(String(64))
     detail: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     at: Mapped[datetime] = mapped_column(TimestampTZ, server_default=func.now())
+    client_event_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), unique=True)
+    ip_hash: Mapped[str | None] = mapped_column(String(64))
+    received_at: Mapped[datetime] = mapped_column(TimestampTZ, server_default=func.now())
 
     __table_args__ = (
         Index("ix_order_events_order_id_at", "order_id", "at"),
         Index("ix_order_events_event_at", "event", "at"),
+        Index("ix_order_events_ip_hash_received_at", "ip_hash", "received_at"),
     )
+
+
+class StorageCleanupRow(Base):
+    """Object keys to delete from storage (replaced clips); a sweeper retries failures."""
+
+    __tablename__ = "storage_cleanup"
+
+    storage_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(TimestampTZ, server_default=func.now())
