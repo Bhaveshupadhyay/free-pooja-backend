@@ -125,8 +125,9 @@ column that is NULL. Edit the row in Supabase's Table Editor or SQL editor; the 
 it up within 30 seconds (`SITE_SETTINGS_CACHE_SECONDS`), with no restart.
 
 ```sql
--- Personal UPI ID, amount filled in by the site. '' (not NULL) turns off the .env QR.
-UPDATE site_settings SET upi_payee_address = 'yourname@okaxis', upi_qr_payload = '';
+-- Personal UPI ID, amount filled in by the site. A UPI ID other than the .env one never
+-- uses the .env QR; '' turns off the .env QR for the .env UPI ID too.
+UPDATE site_settings SET upi_payee_address = 'yourname@okaxis';
 -- Back to the .env values.
 UPDATE site_settings SET upi_payee_address = NULL, upi_payee_name = NULL, upi_qr_payload = NULL;
 ```

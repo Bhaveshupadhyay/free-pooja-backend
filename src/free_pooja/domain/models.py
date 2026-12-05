@@ -220,7 +220,7 @@ class SiteSettings:
     redeploy. None means "not set there": the environment's value is used instead.
 
     upi_qr_payload: an empty string means "no QR", which overrides one set in the
-    environment (e.g. to switch from a merchant QR to a personal UPI ID).
+    environment. A UPI ID other than the environment's never uses the environment's QR.
     """
 
     upi_payee_address: str | None = None

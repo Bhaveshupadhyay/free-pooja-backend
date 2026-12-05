@@ -31,6 +31,20 @@ async def test_row_values_win_and_an_empty_qr_clears_the_merchant_qr() -> None:
     assert payee == UpiPayee(payee_address="me@okaxis", payee_name="Gau Seva", qr_payload=None)
 
 
+async def test_a_new_payee_in_the_row_does_not_inherit_the_environment_qr() -> None:
+    uow = InMemoryUnitOfWorkFactory()
+    uow.store.site_settings = SiteSettings(upi_payee_address="me@okaxis")  # QR left NULL
+    payee = await _service(uow, FakeClock()).upi_payee()
+    assert payee == UpiPayee(payee_address="me@okaxis", payee_name="Gau Seva", qr_payload=None)
+
+    # The same payee as .env keeps the .env QR, and a QR set in the row is used as given.
+    uow.store.site_settings = SiteSettings(upi_payee_address="shop@paytm")
+    assert (await _service(uow, FakeClock()).upi_payee()).qr_payload == MERCHANT_QR
+    own_qr = "upi://pay?pa=me@okaxis&pn=Me&sign=abc"
+    uow.store.site_settings = SiteSettings(upi_payee_address="me@okaxis", upi_qr_payload=own_qr)
+    assert (await _service(uow, FakeClock()).upi_payee()).qr_payload == own_qr
+
+
 async def test_invalid_row_values_fall_back_to_the_environment() -> None:
     uow = InMemoryUnitOfWorkFactory()
     uow.store.site_settings = SiteSettings(
