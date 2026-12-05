@@ -1,0 +1,195 @@
+# Checks every pull request and push to main. Deploys only when asked, from main: a push whose
+# last commit message has [deploy] (e.g. `git commit --allow-empty -m "Deploy [deploy]"`), or
+# "Run workflow" in the Actions tab (`gh workflow run ci-cd.yml --ref main`). A deploy pushes the
+# image to GHCR and rolls it out to the Hostinger VPS over SSH (README.md, "Deploying"). The
+# server only needs Docker, compose.yaml and .env in /opt/free-pooja-backend.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. Other runs never replace each other, so a
+# waiting deploy isn't dropped for a later push that doesn't deploy.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # GHCR names must be lowercase.
+  IMAGE: ghcr.io/bhaveshupadhyay/free-pooja-backend
+  DEPLOY_PATH: /opt/free-pooja-backend
+  # Also set in the Dockerfile: it links the GHCR package to this repo, so the job's token can
+  # pull it, and lets the deploy prune only this app's old images.
+  SOURCE_LABEL: org.opencontainers.image.source=https://github.com/Bhaveshupadhyay/free-pooja-backend
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    services:
+      # A throwaway database for the integration tests (they drop and re-create the schema).
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: pooja_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/pooja_test
+    steps:
+      - uses: actions/checkout@v7
+      # setup-uv publishes no moving major tag, only exact versions.
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run ruff check src tests migrations
+      - run: uv run ruff format --check src tests migrations
+      - run: uv run mypy src tests
+      # Unit and API tests, then the Postgres integration tests, which also run every migration.
+      - run: uv run pytest
+
+  image:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+    steps:
+      - name: Deploy this run?
+        id: plan
+        env:
+          DEPLOY: >-
+            ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch'
+            || (github.event_name == 'push' && contains(github.event.head_commit.message, '[deploy]'))) }}
+        run: echo "deploy=$DEPLOY" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        if: steps.plan.outputs.deploy == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Without a deploy it only builds, to check the Dockerfile.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ steps.plan.outputs.deploy == 'true' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: image
+    if: needs.image.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    # Holds the VPS_* secrets. Add required reviewers to it on GitHub to approve each deploy.
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    # One deploy at a time, never cancelled half-way. Waiting deploys queue in arrival order
+    # (queue: max) instead of replacing each other, so a slow older run can't push out a
+    # newer one; "Skip if a newer commit is live" then drops runs that are already stale.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+      queue: max
+    env:
+      TARGET: ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}
+      SSH_PORT: ${{ secrets.VPS_PORT || '22' }}
+    steps:
+      # The full history, to tell whether the deployed commit is newer than this one.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host vps\n  HostName %s\n  User %s\n  Port %s\n  IdentityFile ~/.ssh/deploy_key\n  StrictHostKeyChecking yes\n' \
+            "${TARGET#*@}" "${TARGET%@*}" "$SSH_PORT" > ~/.ssh/config
+
+      # A slower run for an older commit can get here after a newer deploy; it mustn't roll the
+      # server back. The server keeps the deployed commit in deployed-sha. Redeploying the same
+      # commit is allowed.
+      - name: Skip if a newer commit is live
+        id: fresh
+        run: |
+          # shellcheck disable=SC2029
+          deployed=$(ssh vps "cat '$DEPLOY_PATH/deployed-sha' 2>/dev/null || true")
+          if [ -n "$deployed" ] && [ "$deployed" != "$GITHUB_SHA" ] \
+            && git merge-base --is-ancestor "$GITHUB_SHA" "$deployed" 2>/dev/null; then
+            echo "::notice::$deployed is live and newer than $GITHUB_SHA, so this run doesn't deploy."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Copy compose.yaml
+        if: steps.fresh.outputs.skip != 'true'
+        run: scp compose.yaml "vps:$DEPLOY_PATH/compose.yaml"
+
+      # This job's token can pull the image and expires when the job ends, so the server keeps
+      # no registry password.
+      - name: Log the server in to GHCR
+        if: steps.fresh.outputs.skip != 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$TOKEN" | ssh vps docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Pull, migrate, restart
+        if: steps.fresh.outputs.skip != 'true'
+        run: |
+          # The variables in the ssh command are meant to expand here, on the runner.
+          # shellcheck disable=SC2029
+          ssh vps "API_IMAGE='$IMAGE:${{ github.sha }}' DEPLOY_PATH='$DEPLOY_PATH' SOURCE_LABEL='$SOURCE_LABEL' bash -s" <<'SCRIPT'
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+          docker compose pull api
+          # bash reads this script from stdin, and `compose run` would attach stdin to the
+          # container and swallow the rest of the script, so give it /dev/null.
+          docker compose run --rm -T api alembic upgrade head < /dev/null
+          if ! docker compose up -d --remove-orphans --wait --wait-timeout 120; then
+            docker compose logs --tail 100 api
+            exit 1
+          fi
+          printf '%s\n' "${API_IMAGE##*:}" > deployed-sha
+          # Keeps two weeks of this app's images for rollbacks; other images aren't touched.
+          docker image prune -af --filter "label=$SOURCE_LABEL" --filter until=336h
+          SCRIPT
+
+      # `up --wait` only checks the container. This checks the way users come in (DNS, nginx,
+      # SSL) and fails the run if it's broken.
+      - name: Check the API through its public URL
+        if: steps.fresh.outputs.skip != 'true'
+        env:
+          API_URL: ${{ vars.API_URL }}
+        run: |
+          if [ -z "$API_URL" ]; then
+            echo "::warning::The production environment has no API_URL variable, so the public URL isn't checked."
+            exit 0
+          fi
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors --max-time 10 "${API_URL%/}/readyz"
+
+      - name: Log the server out of GHCR
+        if: always()
+        run: ssh vps docker logout ghcr.io || true

@@ -1,0 +1,51 @@
+# Production on the Hostinger VPS next to CloudPanel. CloudPanel's nginx terminates SSL for
+# api.freepooja.me and proxies to http://127.0.0.1:8100. The API is published on the loopback
+# interface only, so it is never reachable from the internet except through nginx.
+#
+# CI/CD (.github/workflows/ci-cd.yml) deploys main when asked ([deploy] in the last commit
+# message, or a manual run): it copies this file to /opt/free-pooja-backend, pulls the image it
+# built (API_IMAGE, tagged with the commit), runs the migrations and restarts. By hand there:
+#
+#   docker compose pull && docker compose up -d                         # latest image from main
+#   API_IMAGE=ghcr.io/bhaveshupadhyay/free-pooja-backend:<sha> docker compose up -d   # roll back
+#   docker compose logs -f api
+#   docker compose exec api python -m free_pooja.cleanup                # sweep replaced clips
+#
+# Settings are in .env next to this file. Compose expands `$` in .env values, so write a
+# literal `$` as `$$`.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  api:
+    build: .
+    image: ${API_IMAGE:-ghcr.io/bhaveshupadhyay/free-pooja-backend:latest}
+    env_file: .env
+    environment:
+      ENVIRONMENT: production
+      # nginx sets X-Real-IP to the visitor's address. Its requests reach the container from
+      # this network's gateway, so only that subnet may set the header. Defaults only: a value
+      # in .env (e.g. behind a CDN) wins, as compose reads .env for these too.
+      CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-x-real-ip}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.31.88.0/24}
+    networks:
+      - api
+    ports:
+      - "127.0.0.1:8100:8000"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+    logging: *logging
+
+networks:
+  # A fixed subnet, so TRUSTED_PROXIES above can name it. makable-backend uses 172.31.87.0/24.
+  api:
+    ipam:
+      config:
+        - subnet: 172.31.88.0/24

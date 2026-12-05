@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local config and data
+.env
+.env.*
+!.env.example
+.data/
+
+# IDE
+.idea/workspace.xml
+.idea/shelf/
+.DS_Store
+.wrangler/
+
+# Private design notes, kept locally only
+docs/backend_system_design.md
