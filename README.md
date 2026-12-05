@@ -117,6 +117,24 @@ R2 serves the MP4s as plain files with range requests, so they play progressivel
 browser. For adaptive bitrate streaming (HLS/DASH) you'd need Cloudflare Stream, a
 separate paid product.
 
+## Changing the UPI payee without a redeploy
+
+`GET /api/v1/config` takes the UPI payee from the one row of the `site_settings` table,
+falling back to `.env` (`UPI_PAYEE_ADDRESS`, `UPI_PAYEE_NAME`, `UPI_QR_PAYLOAD`) for any
+column that is NULL. Edit the row in Supabase's Table Editor or SQL editor; the site picks
+it up within 30 seconds (`SITE_SETTINGS_CACHE_SECONDS`), with no restart.
+
+```sql
+-- Personal UPI ID, amount filled in by the site. '' (not NULL) turns off the .env QR.
+UPDATE site_settings SET upi_payee_address = 'yourname@okaxis', upi_qr_payload = '';
+-- Back to the .env values.
+UPDATE site_settings SET upi_payee_address = NULL, upi_payee_name = NULL, upi_qr_payload = NULL;
+```
+
+The table refuses a value that isn't a UPI ID (`name@bank`), an empty name, or a QR
+link that doesn't start with `upi://pay?`. If the database can't be read, the API keeps
+the last payee it read.
+
 ## Deploying
 
 Production runs on the Hostinger VPS (CloudPanel) at `https://api.freepooja.me`: CloudPanel's

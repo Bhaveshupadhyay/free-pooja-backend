@@ -21,7 +21,7 @@ from typing import Self
 
 from free_pooja.domain.enums import JobStage
 from free_pooja.domain.errors import DuplicateIdempotencyKeyError, ShortCodeTakenError
-from free_pooja.domain.models import Job, Order, OrderEvent, Recording
+from free_pooja.domain.models import Job, Order, OrderEvent, Recording, SiteSettings
 
 
 @dataclass
@@ -36,6 +36,8 @@ class InMemoryStore:
     ip_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     # Per-key row locks for the cleanup queue, like FOR UPDATE in Postgres.
     cleanup_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    # The site_settings row; tests set it directly, like editing the table.
+    site_settings: SiteSettings = field(default_factory=SiteSettings)
 
 
 @dataclass
@@ -235,12 +237,21 @@ class _StorageCleanup:
         return claimed
 
 
+class _SiteSettings:
+    def __init__(self, store: InMemoryStore) -> None:
+        self._s = store
+
+    async def get(self) -> SiteSettings:
+        return self._s.site_settings
+
+
 class InMemoryUnitOfWork:
     orders: _Orders
     recordings: _Recordings
     jobs: _Jobs
     events: _Events
     storage_cleanup: _StorageCleanup
+    site_settings: _SiteSettings
 
     def __init__(self, store: InMemoryStore, now: Callable[[], datetime]) -> None:
         self._store = store
@@ -258,6 +269,7 @@ class InMemoryUnitOfWork:
         self.storage_cleanup = _StorageCleanup(
             self._store, self._pending, self._now, self._held_locks
         )
+        self.site_settings = _SiteSettings(self._store)
 
     async def _lock_ip_quota(self, key: str) -> None:
         lock = self._store.ip_locks.setdefault(key, asyncio.Lock())

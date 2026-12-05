@@ -120,6 +120,9 @@ class Settings(BaseSettings):
     # QR). When set, the site shows this QR and opens this link unchanged instead of
     # building one: editing a signed link (adding an amount) makes UPI apps refuse it.
     upi_qr_payload: str = ""
+    # The three UPI values above can be changed without a redeploy in the site_settings
+    # table; a value set there wins. GET /config reads the table at most this often.
+    site_settings_cache_seconds: float = Field(default=30.0, ge=0)
     dakshina_amounts: Annotated[list[int], NoDecode] = Field(
         default_factory=lambda: [21, 51, 101, 251]
     )
@@ -189,14 +192,7 @@ class Settings(BaseSettings):
     @field_validator("upi_qr_payload")
     @classmethod
     def _upi_payload(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            return value
-        # Checked by parsing, but returned unchanged: the link may be signed.
-        payee = parse_qs(value.removeprefix("upi://pay?")).get("pa", [""])[0].strip()
-        if not value.startswith("upi://pay?") or not payee:
-            raise ValueError("UPI_QR_PAYLOAD must be the upi://pay?pa=... link from the QR code")
-        return value
+        return check_upi_qr_payload(value)
 
     @field_validator("dakshina_amounts", mode="before")
     @classmethod
@@ -262,6 +258,20 @@ class Settings(BaseSettings):
     @property
     def captcha_enabled(self) -> bool:
         return bool(self.turnstile_secret_key.get_secret_value())
+
+
+def check_upi_qr_payload(value: str) -> str:
+    """A payee's own QR link, stripped; empty means none. Raises ValueError if it isn't one.
+
+    Checked by parsing, but returned unchanged otherwise: the link may be signed.
+    """
+    value = value.strip()
+    if not value:
+        return value
+    payee = parse_qs(value.removeprefix("upi://pay?")).get("pa", [""])[0].strip()
+    if not value.startswith("upi://pay?") or not payee:
+        raise ValueError("UPI_QR_PAYLOAD must be the upi://pay?pa=... link from the QR code")
+    return value
 
 
 @lru_cache

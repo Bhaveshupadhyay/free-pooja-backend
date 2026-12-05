@@ -212,3 +212,17 @@ class OrderEvent:
     # Server time the event was received (never the client's `at`); the volume limit
     # counts by this.
     received_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class SiteSettings:
+    """Values the team can change in the database (the one site_settings row) without a
+    redeploy. None means "not set there": the environment's value is used instead.
+
+    upi_qr_payload: an empty string means "no QR", which overrides one set in the
+    environment (e.g. to switch from a merchant QR to a personal UPI ID).
+    """
+
+    upi_payee_address: str | None = None
+    upi_payee_name: str | None = None
+    upi_qr_payload: str | None = None

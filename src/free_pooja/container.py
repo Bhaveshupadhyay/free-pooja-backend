@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 import httpx
 from sqlalchemy import text
@@ -29,6 +30,7 @@ from free_pooja.repositories.sqlalchemy.unit_of_work import SqlAlchemyUnitOfWork
 from free_pooja.services.events import EventPolicy, EventService
 from free_pooja.services.orders import OrderPolicy, OrderService
 from free_pooja.services.recordings import RecordingService, UploadPolicy
+from free_pooja.services.site_config import SiteConfigService, UpiPayee
 from free_pooja.services.storage_cleanup import StorageCleanupService
 from free_pooja.storage.adapters import LocalFileStorage, R2Storage, SupabaseStorage
 
@@ -50,6 +52,8 @@ class Container:
     clock: Clock
     db_health_check: HealthCheck = _always_healthy
     _closers: list[Closer] = field(default_factory=list)
+    # Unlike the other services it keeps a cache, so there is one per container.
+    _site_config: SiteConfigService | None = field(default=None, init=False, repr=False)
 
     # --- Service factories (cheap; services are stateless) ----------------------------------
 
@@ -92,6 +96,20 @@ class Container:
         return StorageCleanupService(
             uow_factory=self.uow_factory, storage=self.storage, clock=self.clock
         )
+
+    def site_config_service(self) -> SiteConfigService:
+        if self._site_config is None:
+            self._site_config = SiteConfigService(
+                uow_factory=self.uow_factory,
+                clock=self.clock,
+                defaults=UpiPayee(
+                    payee_address=self.settings.upi_payee_address,
+                    payee_name=self.settings.upi_payee_name,
+                    qr_payload=self.settings.upi_qr_payload or None,
+                ),
+                ttl=timedelta(seconds=self.settings.site_settings_cache_seconds),
+            )
+        return self._site_config
 
     # --- Lifecycle ---------------------------------------------------------------------------
 

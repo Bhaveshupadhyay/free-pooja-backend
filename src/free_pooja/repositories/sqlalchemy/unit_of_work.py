@@ -12,6 +12,7 @@ from free_pooja.repositories.sqlalchemy.repositories import (
     SqlJobQueue,
     SqlOrderRepository,
     SqlRecordingRepository,
+    SqlSiteSettingsRepository,
     SqlStorageCleanupQueue,
 )
 
@@ -22,6 +23,7 @@ class SqlAlchemyUnitOfWork:
     jobs: SqlJobQueue
     events: SqlEventRepository
     storage_cleanup: SqlStorageCleanupQueue
+    site_settings: SqlSiteSettingsRepository
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
@@ -34,6 +36,7 @@ class SqlAlchemyUnitOfWork:
         self.jobs = SqlJobQueue(self._session)
         self.events = SqlEventRepository(self._session)
         self.storage_cleanup = SqlStorageCleanupQueue(self._session)
+        self.site_settings = SqlSiteSettingsRepository(self._session)
         return self
 
     async def __aexit__(
