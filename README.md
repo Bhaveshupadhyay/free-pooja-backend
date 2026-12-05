@@ -104,10 +104,11 @@ request, so it suits both the voice clips and the Pandit videos. Use two buckets
 3. **Pandit videos: a public bucket**, e.g. `pooja-media`, connected to a custom domain
    (bucket → Settings → Custom Domains, e.g. `media.example.com`). Don't use the
    `r2.dev` URL in production: it is rate-limited and isn't cached. Upload with
-   `scripts/upload_media.sh pooja-media ~/Downloads/pandit/video/lipsync 1` and set
-   `MEDIA_BASE_URL=https://media.example.com`. `GET /api/v1/config` returns it, and the
-   site plays `{media_base_url}/v{asset_version}/<file>.mp4`. Files are cached for a
-   year; to change a video, upload under a new version and bump `ASSET_VERSION`.
+   `scripts/upload_media.sh pooja-media ../free-pooja-web/public/media/v1 v1` and set
+   `MEDIA_BASE_URL=https://media.example.com/v1` (the version folder is part of the
+   base). `GET /api/v1/config` returns it, and the site plays
+   `{media_base_url}/clips/<id>.mp4`. Files are cached for a year and marked immutable;
+   to change a video, upload the set under a new prefix (`v2`) and point the base at it.
 
 R2 serves the MP4s as plain files with range requests, so they play progressively in the
 browser. For adaptive bitrate streaming (HLS/DASH) you'd need Cloudflare Stream, a

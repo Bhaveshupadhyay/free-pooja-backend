@@ -120,8 +120,9 @@ class Settings(BaseSettings):
         default_factory=lambda: [21, 51, 101, 251]
     )
     asset_version: int = 1
-    # Public base URL of the Pandit videos (an R2 bucket on a custom domain, e.g.
-    # https://media.example.com). The site plays `{media_base_url}/{path}`. Don't use
+    # Public base URL of the Pandit videos, version folder included (an R2 bucket on a
+    # custom domain, e.g. https://media.example.com/v1). The site plays
+    # `{media_base_url}/clips/<id>.mp4`. Don't use
     # the bucket's r2.dev URL in production: it is rate-limited and uncached.
     media_base_url: str = ""
 

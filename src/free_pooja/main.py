@@ -75,4 +75,3 @@ def create_app(
 def _max_request_bytes(settings: Settings) -> int:
     # The largest legitimate body is one clip plus its multipart framing and form fields.
     return settings.max_upload_bytes + 64 * 1024
-

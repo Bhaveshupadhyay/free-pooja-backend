@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# Upload the Pandit videos to the public media bucket on Cloudflare R2.
+# Upload the Pandit media (clips, posters, stills) to the public R2 media bucket.
 #
-#   scripts/upload_media.sh <bucket> <source-dir> [asset-version]
-#   e.g. scripts/upload_media.sh pooja-media ~/Downloads/pandit/video/lipsync 1
+#   scripts/upload_media.sh <bucket> <source-dir> [prefix]
+#   e.g. scripts/upload_media.sh pooja-media ../free-pooja-web/public/media/v1 v1
 #
-# Every .mp4 under <source-dir> goes to v<asset-version>/<relative path>, so the site
-# plays {MEDIA_BASE_URL}/v1/C_1_rest.mp4. Files are cached for a year: to change a
-# video, upload under a new version and bump ASSET_VERSION instead of overwriting.
-# Needs `npx wrangler login` with R2 access (R2 must be enabled on the account).
+# Every .mp4/.jpg/.png under <source-dir> goes to <prefix>/<relative path>, so the site
+# (VITE_MEDIA_BASE_URL / MEDIA_BASE_URL = https://media.freepooja.me/v1) plays
+# .../v1/clips/C_1_rest.mp4. Files are cached for a year: to change media, upload a
+# new prefix (v2) and point the base URL at it instead of overwriting.
+# Needs `npx wrangler login` on the account that owns the bucket.
 set -euo pipefail
 
 bucket="${1:?bucket name}"
 src="${2:?source directory}"
-version="${3:-1}"
+prefix="${3:-v1}"
 
 cd "$src"
-find . -type f -iname '*.mp4' -print0 | sort -z | while IFS= read -r -d '' file; do
-  key="v${version}/${file#./}"
-  echo "uploading ${key}"
-  npx wrangler r2 object put "${bucket}/${key}" \
-    --remote \
-    --file "$file" \
-    --content-type video/mp4 \
-    --cache-control "public, max-age=31536000, immutable"
-done
+find . -type f \( -iname '*.mp4' -o -iname '*.jpg' -o -iname '*.png' \) -print0 | sort -z |
+  while IFS= read -r -d '' file; do
+    case "$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')" in
+      *.mp4) type=video/mp4 ;;
+      *.jpg) type=image/jpeg ;;
+      *.png) type=image/png ;;
+    esac
+    key="${prefix}/${file#./}"
+    echo "uploading ${key}"
+    npx wrangler r2 object put "${bucket}/${key}" \
+      --remote \
+      --file "$file" \
+      --content-type "$type" \
+      --cache-control "public, max-age=31536000, immutable" >/dev/null
+  done
