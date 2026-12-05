@@ -6,6 +6,7 @@ in the database, without editing .env and restarting the server.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -49,11 +50,25 @@ class SiteConfigService:
         self._ttl = ttl
         self._cached: UpiPayee | None = None
         self._expires_at: datetime | None = None
+        # One refresh at a time: requests that find the cache expired together share a read.
+        self._refresh = asyncio.Lock()
+
+    def _fresh(self) -> UpiPayee | None:
+        if self._expires_at is not None and self._clock.now() < self._expires_at:
+            return self._cached
+        return None
 
     async def upi_payee(self) -> UpiPayee:
+        if (payee := self._fresh()) is not None:
+            return payee
+        async with self._refresh:
+            # Another request may have refreshed it while this one waited.
+            if (payee := self._fresh()) is not None:
+                return payee
+            return await self._read()
+
+    async def _read(self) -> UpiPayee:
         now = self._clock.now()
-        if self._cached is not None and self._expires_at is not None and now < self._expires_at:
-            return self._cached
         try:
             async with self._uow_factory() as uow:
                 row = await uow.site_settings.get()

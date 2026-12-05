@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
+from typing import Self, cast
 
 from free_pooja.domain.models import SiteSettings
+from free_pooja.domain.ports import UnitOfWorkFactory
 from free_pooja.repositories.memory import InMemoryUnitOfWork, InMemoryUnitOfWorkFactory
 from free_pooja.services.site_config import SiteConfigService, UpiPayee
 from tests.conftest import FakeClock
@@ -71,3 +74,38 @@ async def test_keeps_the_last_payee_when_the_database_fails() -> None:
     assert (await service.upi_payee()).payee_address == "me@okaxis"
     # Before any successful read, the environment's payee is used.
     assert await SiteConfigService(uow, clock, ENV, timedelta(0)).upi_payee() == ENV
+
+
+class _SlowSiteSettings:
+    async def get(self) -> SiteSettings:
+        await asyncio.sleep(0.01)  # lets the other requests reach the cache check
+        return SiteSettings(upi_payee_address="me@okaxis")
+
+
+class _SlowUow:
+    site_settings = _SlowSiteSettings()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+class SlowUowFactory:
+    """Opens units of work whose site_settings read takes a moment, and counts them."""
+
+    def __init__(self) -> None:
+        self.opened = 0
+
+    def __call__(self) -> _SlowUow:
+        self.opened += 1
+        return _SlowUow()
+
+
+async def test_requests_at_expiry_share_one_read() -> None:
+    uow = SlowUowFactory()
+    service = SiteConfigService(cast(UnitOfWorkFactory, uow), FakeClock(), ENV, timedelta(30))
+    payees = await asyncio.gather(*(service.upi_payee() for _ in range(5)))
+    assert {p.payee_address for p in payees} == {"me@okaxis"}
+    assert uow.opened == 1
