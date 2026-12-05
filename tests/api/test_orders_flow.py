@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 
 import httpx
@@ -12,6 +13,7 @@ from free_pooja.main import create_app
 from free_pooja.repositories.memory import InMemoryUnitOfWorkFactory
 from free_pooja.services.orders import OrderService
 from free_pooja.storage.adapters import InMemoryStorage
+from tests.conftest import FakeClock
 
 API = "/api/v1"
 
@@ -169,7 +171,10 @@ async def test_dakshina_and_events(
         f"{API}/events",
         json={
             "session_id": "sess_12345678",
-            "events": [{"name": "landing"}, {"name": "mic_allowed"}],
+            "events": [
+                {"name": "landing", "id": str(uuid.uuid4())},
+                {"name": "mic_allowed", "id": str(uuid.uuid4())},
+            ],
         },
     )
     assert res.status_code == 202
@@ -190,7 +195,7 @@ async def test_dakshina_and_events(
         json={
             "session_id": "sess_12345678",
             "order_id": order_id,
-            "events": [{"name": "wa_opened"}],
+            "events": [{"name": "wa_opened", "id": str(uuid.uuid4())}],
         },
     )
     assert res.status_code == 404
@@ -228,7 +233,7 @@ async def test_rerecording_replaces_clip_and_cleans_up_old_one(
     # The row points at the second take, the first object is gone, nothing is left queued.
     assert storage.objects[recording.storage_key][0] == b"second-take"
     assert [k for k in storage.objects if "/raw/name-" in k] == [recording.storage_key]
-    assert uow_factory.store.storage_cleanup == set()
+    assert uow_factory.store.storage_cleanup == {}
 
 
 async def test_rejected_upload_keeps_committed_clip(
@@ -307,27 +312,58 @@ async def test_retried_event_batch_is_stored_once(
     assert [e.name for e in uow_factory.store.events] == ["landing", "mic_allowed"]
 
 
+def _event(name: str, **extra: object) -> dict[str, object]:
+    return {"name": name, "id": str(uuid.uuid4()), **extra}
+
+
 async def test_naive_event_timestamp_is_rejected(client: httpx.AsyncClient) -> None:
-    body = {
+    body: dict[str, object] = {
         "session_id": "sess_12345678",
-        "events": [{"name": "landing", "at": "2026-12-05T12:00:00"}],
+        "events": [_event("landing", at="2026-12-05T12:00:00")],
     }
     assert (await client.post(f"{API}/events", json=body)).status_code == 422
-    body["events"] = [{"name": "landing", "at": "2026-12-05T12:00:00+05:30"}]
+    body["events"] = [_event("landing", at="2026-12-05T12:00:00+05:30")]
     assert (await client.post(f"{API}/events", json=body)).status_code == 202
 
 
-async def test_anonymous_events_are_capped_per_ip(settings: Settings, container: Container) -> None:
+async def test_event_without_id_is_rejected(client: httpx.AsyncClient) -> None:
+    body = {"session_id": "sess_12345678", "events": [{"name": "landing"}]}
+    assert (await client.post(f"{API}/events", json=body)).status_code == 422
+
+
+async def test_anonymous_events_are_capped_per_ip(
+    settings: Settings, container: Container, clock: FakeClock
+) -> None:
     capped = settings.model_copy(update={"max_anonymous_events_per_ip_per_hour": 3})
     container.settings = capped
     app = create_app(capped, container_factory=lambda _: container)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-            body = {"session_id": "sess_12345678", "events": [{"name": "landing"}] * 2}
-            assert (await c.post(f"{API}/events", json=body)).status_code == 202
-            res = await c.post(f"{API}/events", json=body)
-            assert res.status_code == 429
+            full = {"session_id": "sess_12345678", "events": [_event("a") for _ in range(3)]}
+            assert (await c.post(f"{API}/events", json=full)).status_code == 202
+            # An exact replay of a stored batch adds nothing, so it isn't charged.
+            assert (await c.post(f"{API}/events", json=full)).status_code == 202
+            more = {"session_id": "sess_12345678", "events": [_event("b")]}
+            assert (await c.post(f"{API}/events", json=more)).status_code == 429
+            # The window is an hour of server receive time.
+            clock.advance(minutes=61)
+            assert (await c.post(f"{API}/events", json=more)).status_code == 202
+
+
+async def test_idempotent_retry_reports_uploaded_slots(
+    client: httpx.AsyncClient, order_payload: dict[str, object]
+) -> None:
+    key = {"Idempotency-Key": "submit_0123456789abcdef"}
+    first = await client.post(f"{API}/orders", json=order_payload, headers=key)
+    order_id = first.json()["id"]
+    headers = {"X-Order-Token": first.json()["access_token"]}
+    await client.post(f"{API}/orders/{order_id}/start", headers=headers, json={})
+    assert (await _upload(client, order_id, headers, "name")).status_code == 200
+
+    retry = await client.post(f"{API}/orders", json=order_payload, headers=key)
+    assert retry.json()["uploaded_slots"] == ["name"]
+    assert "name" not in retry.json()["missing_slots"]
 
 
 async def test_oversized_body_is_refused_before_parsing(

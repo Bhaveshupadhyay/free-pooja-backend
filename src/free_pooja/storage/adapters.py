@@ -60,7 +60,8 @@ class SupabaseStorage:
             )
         except httpx.HTTPError as exc:
             raise StorageError("Could not reach object storage.") from exc
-        if response.status_code >= 400:
+        # Only a 2xx means the bytes are stored (a 3xx is not followed and wrote nothing).
+        if not response.is_success:
             raise StorageError(
                 "Object storage rejected the upload.",
                 details={"status": response.status_code},
@@ -74,8 +75,8 @@ class SupabaseStorage:
         except httpx.HTTPError as exc:
             raise StorageError("Could not reach object storage.") from exc
         # A key that's already gone is not an error: the bucket endpoint returns 200 with
-        # an empty list. Any 4xx/5xx (including a missing bucket) is.
-        if response.status_code >= 400:
+        # an empty list. Anything but 2xx (a 3xx isn't followed; a missing bucket) is.
+        if not response.is_success:
             raise StorageError(
                 "Could not delete the object.", details={"status": response.status_code}
             )

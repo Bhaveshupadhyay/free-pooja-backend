@@ -85,18 +85,16 @@ class RecordingService:
         if duration_s is not None and not 0 <= duration_s <= _MAX_DURATION_S:
             raise ValidationFailedError("Invalid recording duration.")
 
-        # 1) Check access without holding a transaction open during the upload.
+        # 1) Check access, and register the attempt's key in the cleanup queue *before*
+        #    any bytes are written. Whatever happens next (a storage timeout, a failed or
+        #    ambiguous commit, a crash), an object under this key is always tracked.
+        key = recording_key(order_id, slot, mime, uuid.uuid4())
         async with self._uow_factory() as uow:
             order = await load_authorized_order(uow, order_id, token)
             order.ensure_can_record()
+            await uow.storage_cleanup.add(key)
+            await uow.commit()
 
-        # 2) Store the bytes under a key no other upload uses. Nothing points to it yet.
-        key = recording_key(order_id, slot, mime, uuid.uuid4())
-        await self._storage.put(key, data, content_type or mime)
-
-        # 3) Publish it, re-checking state under a row lock (the order may have completed
-        #    meanwhile). The displaced clip is read under the same lock and queued for
-        #    deletion in the same transaction, so its cleanup survives a failed delete.
         recording = Recording(
             order_id=order_id,
             slot=slot,
@@ -106,11 +104,20 @@ class RecordingService:
             duration_s=duration_s,
             uploaded_at=self._clock.now(),
         )
-        committed = False
         try:
+            # 2) Store the bytes. Nothing points to this key yet.
+            await self._storage.put(key, data, content_type or mime)
+
+            # 3) Publish it, re-checking state under a row lock (the order may have
+            #    completed meanwhile). Claiming the key takes it off the cleanup queue in
+            #    the same transaction that points the row at it; the displaced clip goes
+            #    onto the queue in that transaction too.
             async with self._uow_factory() as uow:
                 order = await load_authorized_order(uow, order_id, token, for_update=True)
                 order.ensure_can_record()
+                if not await uow.storage_cleanup.claim(key):
+                    # A sweeper already removed this (very old) attempt.
+                    raise StorageError("The upload took too long. Please record again.")
                 displaced = next(
                     (
                         r.storage_key
@@ -134,12 +141,8 @@ class RecordingService:
                     ]
                 )
                 await uow.commit()
-                committed = True
         except BaseException:
-            if not committed:
-                # Never published: remove only this attempt's object. The committed
-                # clip, if any, is untouched.
-                await self._delete_quietly(key)
+            await self._discard_if_unpublished(key)
             raise
 
         if displaced is not None:
@@ -147,18 +150,39 @@ class RecordingService:
         return recording
 
     async def _clean_up(self, key: str) -> None:
-        """Best effort: the upload already succeeded. A failure leaves the key queued in
-        storage_cleanup for a later sweep instead of failing the request."""
+        """Best effort: the upload already succeeded. On failure the key stays queued and
+        `StorageCleanupService.sweep` deletes it later."""
         try:
-            await self._storage.delete(key)
-            async with self._uow_factory() as uow:
-                await uow.storage_cleanup.remove(key)
-                await uow.commit()
+            await delete_queued_key(self._uow_factory, self._storage, key)
         except Exception:
             logger.warning("replaced clip not deleted yet; left queued", exc_info=True)
 
-    async def _delete_quietly(self, key: str) -> None:
+    async def _discard_if_unpublished(self, key: str) -> None:
+        """After a failure, delete the attempt only if no recording points to it.
+
+        The commit may have succeeded even though it raised (connection lost while the
+        reply was in flight), so the outcome is checked in a fresh transaction rather
+        than assumed. If even that fails, the key stays queued for the sweeper, which
+        makes the same check.
+        """
         try:
-            await self._storage.delete(key)
-        except StorageError:
-            logger.warning("could not delete an unpublished clip", exc_info=True)
+            await delete_queued_key(self._uow_factory, self._storage, key)
+        except Exception:
+            logger.warning("unpublished clip left queued for the sweeper", exc_info=True)
+
+
+async def delete_queued_key(
+    uow_factory: UnitOfWorkFactory, storage: ObjectStorage, key: str
+) -> bool:
+    """Delete a queued object if no recording references it; True if it was handled.
+
+    The queue row is claimed first and kept until the object is gone, so a concurrent
+    publish of the same key waits for this decision (and then fails cleanly).
+    """
+    async with uow_factory() as uow:
+        if not await uow.storage_cleanup.claim(key):
+            return False  # published or already cleaned up
+        if not await uow.recordings.key_in_use(key):
+            await storage.delete(key)
+        await uow.commit()
+    return True

@@ -38,7 +38,7 @@ class TurnstileVerifier:
             return False
         try:
             payload = response.json()
-        except ValueError:
+        except ValueError, RecursionError:  # RecursionError: absurdly nested JSON
             logger.warning("turnstile returned invalid JSON")
             return False
         success = payload.get("success") if isinstance(payload, dict) else None

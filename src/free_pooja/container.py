@@ -29,6 +29,7 @@ from free_pooja.repositories.sqlalchemy.unit_of_work import SqlAlchemyUnitOfWork
 from free_pooja.services.events import EventPolicy, EventService
 from free_pooja.services.orders import OrderPolicy, OrderService
 from free_pooja.services.recordings import RecordingService, UploadPolicy
+from free_pooja.services.storage_cleanup import StorageCleanupService
 from free_pooja.storage.adapters import LocalFileStorage, SupabaseStorage
 
 HealthCheck = Callable[[], Awaitable[None]]
@@ -85,6 +86,11 @@ class Container:
                     self.settings.max_anonymous_events_per_ip_per_hour
                 ),
             ),
+        )
+
+    def storage_cleanup_service(self) -> StorageCleanupService:
+        return StorageCleanupService(
+            uow_factory=self.uow_factory, storage=self.storage, clock=self.clock
         )
 
     # --- Lifecycle ---------------------------------------------------------------------------

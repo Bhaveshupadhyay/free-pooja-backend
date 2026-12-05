@@ -38,6 +38,7 @@ class OrderRepository(Protocol):
 class RecordingRepository(Protocol):
     async def upsert(self, recording: Recording) -> None: ...
     async def list_for_order(self, order_id: uuid.UUID) -> list[Recording]: ...
+    async def key_in_use(self, storage_key: str) -> bool: ...
 
 
 class JobQueue(Protocol):
@@ -54,16 +55,33 @@ class EventRepository(Protocol):
 
     async def count_anonymous_by_ip_since(self, ip_hash: str, since: datetime) -> int: ...
 
+    async def existing_client_ids(self, ids: list[uuid.UUID]) -> set[uuid.UUID]: ...
+
+    async def lock_ip_quota(self, ip_hash: str) -> None:
+        """Serialise the per-IP anonymous-event count-and-insert until the transaction ends."""
+        ...
+
 
 class StorageCleanupQueue(Protocol):
-    """Object keys that no recording points to any more and must be deleted from storage.
+    """Object keys that no recording may point to: delete them from storage.
 
-    The key is queued in the same transaction that drops the reference, so a failed or
-    interrupted delete is retried later instead of leaving personal audio behind.
+    Two kinds of key are queued, each in a committed transaction:
+    * an upload attempt, *before* its bytes are written; publishing the recording
+      claims (removes) it in the same transaction that points the row at it;
+    * a replaced clip, in the transaction that drops the reference to it.
+    So any object that might exist without a referencing row is always listed here, and
+    `StorageCleanupService.sweep` deletes what is left once it is old enough.
     """
 
     async def add(self, key: str) -> None: ...
-    async def remove(self, key: str) -> None: ...
+
+    async def claim(self, key: str) -> bool:
+        """Remove the key, waiting for a sweeper that holds it; False if already gone."""
+        ...
+
+    async def claim_stale(self, before: datetime, limit: int) -> list[str]:
+        """Lock up to `limit` keys queued before `before`, skipping ones locked elsewhere."""
+        ...
 
 
 class UnitOfWork(Protocol):

@@ -15,7 +15,7 @@ import copy
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import Self
 
@@ -30,7 +30,8 @@ class InMemoryStore:
     recordings: dict[tuple[uuid.UUID, str], Recording] = field(default_factory=dict)
     jobs: dict[tuple[uuid.UUID, str], Job] = field(default_factory=dict)
     events: list[OrderEvent] = field(default_factory=list)
-    storage_cleanup: set[str] = field(default_factory=set)
+    # key -> time queued
+    storage_cleanup: dict[str, datetime] = field(default_factory=dict)
     last_job_id: int = 0
     ip_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 
@@ -41,7 +42,7 @@ class _Pending:
     recordings: dict[tuple[uuid.UUID, str], Recording] = field(default_factory=dict)
     jobs: dict[tuple[uuid.UUID, str], Job] = field(default_factory=dict)
     events: list[OrderEvent] = field(default_factory=list)
-    cleanup_added: set[str] = field(default_factory=set)
+    cleanup_added: dict[str, datetime] = field(default_factory=dict)
     cleanup_removed: set[str] = field(default_factory=set)
 
 
@@ -114,6 +115,10 @@ class _Recordings:
         visible = {**self._s.recordings, **self._p.recordings}
         return [copy.deepcopy(r) for (oid, _), r in visible.items() if oid == order_id]
 
+    async def key_in_use(self, storage_key: str) -> bool:
+        visible = {**self._s.recordings, **self._p.recordings}
+        return any(r.storage_key == storage_key for r in visible.values())
+
 
 class _Jobs:
     def __init__(self, store: InMemoryStore, pending: _Pending) -> None:
@@ -133,9 +138,15 @@ class _Jobs:
 
 
 class _Events:
-    def __init__(self, store: InMemoryStore, pending: _Pending) -> None:
+    def __init__(
+        self,
+        store: InMemoryStore,
+        pending: _Pending,
+        lock_ip: Callable[[str], Awaitable[None]],
+    ) -> None:
         self._s = store
         self._p = pending
+        self._lock_ip = lock_ip
 
     async def add_many(self, events: list[OrderEvent]) -> None:
         seen = {e.client_event_id for e in [*self._s.events, *self._p.events]}
@@ -147,25 +158,50 @@ class _Events:
             self._p.events.append(copy.deepcopy(event))
 
     async def count_anonymous_by_ip_since(self, ip_hash: str, since: datetime) -> int:
-        # The in-memory store keeps no receive time; every stored event counts.
         return sum(
             1
             for e in [*self._s.events, *self._p.events]
-            if e.ip_hash == ip_hash and e.order_id is None
+            if e.ip_hash == ip_hash
+            and e.order_id is None
+            and e.received_at is not None
+            and e.received_at >= since
         )
+
+    async def existing_client_ids(self, ids: list[uuid.UUID]) -> set[uuid.UUID]:
+        stored = {e.client_event_id for e in [*self._s.events, *self._p.events]}
+        return {i for i in ids if i in stored}
+
+    async def lock_ip_quota(self, ip_hash: str) -> None:
+        await self._lock_ip(f"events:{ip_hash}")
 
 
 class _StorageCleanup:
-    def __init__(self, pending: _Pending) -> None:
+    def __init__(self, store: InMemoryStore, pending: _Pending, now: Callable[[], datetime]):
+        self._s = store
         self._p = pending
+        self._now = now
+
+    def _visible(self) -> set[str]:
+        return (set(self._s.storage_cleanup) | set(self._p.cleanup_added)) - (
+            self._p.cleanup_removed
+        )
 
     async def add(self, key: str) -> None:
         self._p.cleanup_removed.discard(key)
-        self._p.cleanup_added.add(key)
+        self._p.cleanup_added[key] = self._now()
 
-    async def remove(self, key: str) -> None:
-        self._p.cleanup_added.discard(key)
+    async def claim(self, key: str) -> bool:
+        present = key in self._visible()
+        self._p.cleanup_added.pop(key, None)
         self._p.cleanup_removed.add(key)
+        return present
+
+    async def claim_stale(self, before: datetime, limit: int) -> list[str]:
+        queued = {**self._s.storage_cleanup, **self._p.cleanup_added}
+        stale = sorted(
+            (at, key) for key, at in queued.items() if key in self._visible() and at < before
+        )
+        return [key for _, key in stale[:limit]]
 
 
 class InMemoryUnitOfWork:
@@ -175,20 +211,23 @@ class InMemoryUnitOfWork:
     events: _Events
     storage_cleanup: _StorageCleanup
 
-    def __init__(self, store: InMemoryStore) -> None:
+    def __init__(self, store: InMemoryStore, now: Callable[[], datetime]) -> None:
         self._store = store
+        self._now = now
         self._pending = _Pending()
         self._held_locks: list[asyncio.Lock] = []
 
     def _bind(self) -> None:
-        self.orders = _Orders(self._store, self._pending, self._lock_ip_quota)
+        self.orders = _Orders(
+            self._store, self._pending, lambda ip: self._lock_ip_quota(f"orders:{ip}")
+        )
         self.recordings = _Recordings(self._store, self._pending)
         self.jobs = _Jobs(self._store, self._pending)
-        self.events = _Events(self._store, self._pending)
-        self.storage_cleanup = _StorageCleanup(self._pending)
+        self.events = _Events(self._store, self._pending, self._lock_ip_quota)
+        self.storage_cleanup = _StorageCleanup(self._store, self._pending, self._now)
 
-    async def _lock_ip_quota(self, ip_hash: str) -> None:
-        lock = self._store.ip_locks.setdefault(ip_hash, asyncio.Lock())
+    async def _lock_ip_quota(self, key: str) -> None:
+        lock = self._store.ip_locks.setdefault(key, asyncio.Lock())
         if lock in self._held_locks:
             return
         await lock.acquire()
@@ -217,8 +256,9 @@ class InMemoryUnitOfWork:
                 job.id = s.last_job_id
                 s.jobs[key] = job
         s.events.extend(p.events)
-        s.storage_cleanup |= p.cleanup_added
-        s.storage_cleanup -= p.cleanup_removed
+        for storage_key in p.cleanup_removed:
+            s.storage_cleanup.pop(storage_key, None)
+        s.storage_cleanup.update(p.cleanup_added)
         self._release_locks()
         self._pending = _Pending()
         self._bind()
@@ -235,8 +275,14 @@ class InMemoryUnitOfWork:
 
 
 class InMemoryUnitOfWorkFactory:
-    def __init__(self, store: InMemoryStore | None = None) -> None:
+    def __init__(
+        self,
+        store: InMemoryStore | None = None,
+        now: Callable[[], datetime] | None = None,
+    ) -> None:
         self.store = store or InMemoryStore()
+        # Stamps the cleanup queue, like the column's server default.
+        self.now = now or (lambda: datetime.now(UTC))
 
     def __call__(self) -> InMemoryUnitOfWork:
-        return InMemoryUnitOfWork(self.store)
+        return InMemoryUnitOfWork(self.store, self.now)

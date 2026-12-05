@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -11,13 +11,16 @@ from starlette.requests import Request
 
 from free_pooja.api.deps import get_client_ip
 from free_pooja.core.config import Environment, Settings, StorageBackend
-from free_pooja.domain.enums import Gender, Intention, PlaceForm
-from free_pooja.domain.errors import ShortCodeTakenError
+from free_pooja.core.security import hash_token
+from free_pooja.domain.enums import Gender, Intention, PlaceForm, RecordingSlot
+from free_pooja.domain.errors import ShortCodeTakenError, StorageError
 from free_pooja.domain.models import DevoteeDetails, Order, OrderEvent
 from free_pooja.integrations.captcha import TurnstileVerifier
-from free_pooja.repositories.memory import InMemoryUnitOfWorkFactory
+from free_pooja.repositories.memory import InMemoryUnitOfWork, InMemoryUnitOfWorkFactory
 from free_pooja.services.orders import OrderService
-from free_pooja.storage.adapters import SupabaseStorage
+from free_pooja.services.recordings import RecordingService, UploadPolicy
+from free_pooja.services.storage_cleanup import StorageCleanupService
+from free_pooja.storage.adapters import InMemoryStorage, SupabaseStorage
 
 NOW = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
 
@@ -166,3 +169,173 @@ async def test_supabase_delete_uses_bucket_endpoint_with_prefixes() -> None:
     assert req.method == "DELETE"
     assert str(req.url) == "https://p.supabase.co/storage/v1/object/recordings"
     assert req.read() == b'{"prefixes":["orders/1/raw/name-ab.webm"]}'
+
+
+# --- Second review round -----------------------------------------------------------------
+
+
+def test_cors_entries_must_be_origins() -> None:
+    assert _settings(cors_origins="https://Pooja.example/,http://localhost:5173").cors_origins == [
+        "https://pooja.example",
+        "http://localhost:5173",
+    ]
+    assert _settings(cors_origins="https://pooja.example:8443").cors_origins == [
+        "https://pooja.example:8443"
+    ]
+    for bad in ("https://pooja.example/app", "https://pooja.example?x=1", "pooja.example"):
+        with pytest.raises(ValidationError, match="not an origin"):
+            _settings(cors_origins=bad)
+
+
+async def test_deeply_nested_turnstile_json_fails_closed() -> None:
+    body = b"[" * 100_000 + b"]" * 100_000
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    async with httpx.AsyncClient(transport=transport) as http:
+        assert await TurnstileVerifier(http, "secret").verify("token", None) is False
+
+
+@pytest.mark.parametrize("method", ["put", "delete"])
+async def test_supabase_redirect_is_not_success(method: str) -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(307, headers={"location": "https://elsewhere"})
+    )
+    async with httpx.AsyncClient(transport=transport) as http:
+        storage = SupabaseStorage(http, "https://p.supabase.co", "key", "recordings")
+        with pytest.raises(StorageError):
+            if method == "put":
+                await storage.put("k", b"x", "audio/webm")
+            else:
+                await storage.delete("k")
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.current = NOW
+
+    def now(self) -> datetime:
+        return self.current
+
+
+class _FlakyStorage(InMemoryStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_put = False
+        self.fail_delete = False
+
+    async def put(self, key: str, data: bytes, content_type: str) -> None:
+        await super().put(key, data, content_type)  # the bytes land...
+        if self.fail_put:
+            raise StorageError("timeout")  # ...but the reply is lost
+
+    async def delete(self, key: str) -> None:
+        if self.fail_delete:
+            raise StorageError("down")
+        await super().delete(key)
+
+
+async def _voice_order(factory: InMemoryUnitOfWorkFactory) -> tuple[uuid.UUID, str]:
+    token = "t" * 43
+    order = _order()
+    order.access_token_hash = hash_token(token)
+    order.start_sankalp(None, NOW)
+    async with factory() as uow:
+        await uow.orders.add(order)
+        await uow.commit()
+    return order.id, token
+
+
+def _services(
+    storage: InMemoryStorage,
+) -> tuple[InMemoryUnitOfWorkFactory, RecordingService, StorageCleanupService, _Clock]:
+    clock = _Clock()
+    factory = InMemoryUnitOfWorkFactory(now=clock.now)
+    policy = UploadPolicy(max_bytes=1000, allowed_mime_types=frozenset({"audio/webm"}))
+    return (
+        factory,
+        RecordingService(factory, storage, clock, policy),
+        StorageCleanupService(factory, storage, clock, grace=timedelta(hours=1)),
+        clock,
+    )
+
+
+async def test_storage_timeout_leaves_key_queued_and_sweep_deletes_it() -> None:
+    storage = _FlakyStorage()
+    factory, recordings, sweeper, clock = _services(storage)
+    order_id, token = await _voice_order(factory)
+    storage.fail_put = True
+    storage.fail_delete = True  # and the immediate discard fails too
+    with pytest.raises(StorageError):
+        await recordings.upload(order_id, token, RecordingSlot.NAME, b"x", "audio/webm", None)
+    assert len(storage.objects) == 1
+    assert len(factory.store.storage_cleanup) == 1
+
+    storage.fail_delete = False
+    assert (await sweeper.sweep()).deleted == 0  # too young: may still be publishing
+    clock.current += timedelta(hours=2)
+    assert (await sweeper.sweep()).deleted == 1
+    assert storage.objects == {}
+    assert factory.store.storage_cleanup == {}
+
+
+async def test_failed_replaced_clip_delete_is_swept_later() -> None:
+    storage = _FlakyStorage()
+    factory, recordings, sweeper, clock = _services(storage)
+    order_id, token = await _voice_order(factory)
+    first = await recordings.upload(order_id, token, RecordingSlot.NAME, b"1", "audio/webm", None)
+    storage.fail_delete = True
+    second = await recordings.upload(order_id, token, RecordingSlot.NAME, b"2", "audio/webm", None)
+    assert set(storage.objects) == {first.storage_key, second.storage_key}
+    assert set(factory.store.storage_cleanup) == {first.storage_key}
+
+    storage.fail_delete = False
+    clock.current += timedelta(hours=2)
+    result = await sweeper.sweep()
+    assert (result.deleted, result.failed) == (1, 0)
+    assert set(storage.objects) == {second.storage_key}
+
+
+async def test_ambiguous_commit_keeps_the_published_clip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = InMemoryStorage()
+    factory, recordings, sweeper, clock = _services(storage)
+    order_id, token = await _voice_order(factory)
+
+    real_commit = InMemoryUnitOfWork.commit
+    calls = 0
+
+    async def commit_then_lose_reply(self: InMemoryUnitOfWork) -> None:
+        nonlocal calls
+        calls += 1
+        await real_commit(self)
+        if calls == 2:  # the publish transaction: applied, but the caller sees an error
+            raise ConnectionError("connection lost")
+
+    monkeypatch.setattr(InMemoryUnitOfWork, "commit", commit_then_lose_reply)
+    with pytest.raises(ConnectionError):
+        await recordings.upload(order_id, token, RecordingSlot.NAME, b"x", "audio/webm", None)
+    monkeypatch.undo()
+
+    (recording,) = factory.store.recordings.values()
+    assert recording.storage_key in storage.objects  # not deleted
+    clock.current += timedelta(hours=2)
+    await sweeper.sweep()
+    assert recording.storage_key in storage.objects
+
+
+async def test_publish_fails_cleanly_if_sweeper_took_the_attempt() -> None:
+    storage = InMemoryStorage()
+    factory, recordings, _, _ = _services(storage)
+    order_id, token = await _voice_order(factory)
+
+    class _SweptStorage(InMemoryStorage):
+        async def put(self, key: str, data: bytes, content_type: str) -> None:
+            await super().put(key, data, content_type)
+            async with factory() as uow:  # a sweeper removes the attempt meanwhile
+                await uow.storage_cleanup.claim(key)
+                await uow.commit()
+
+    recordings._storage = _SweptStorage()
+    with pytest.raises(StorageError, match="too long"):
+        await recordings.upload(order_id, token, RecordingSlot.NAME, b"x", "audio/webm", None)
+    assert factory.store.recordings == {}

@@ -32,7 +32,7 @@ make dev                      # http://localhost:8000/docs
 | `PUT` | `/api/v1/orders/{id}/recordings/{slot}` | Multipart voice clip for a stop (`repeat_1..3`, `city`, `gotra`, `parent`, `name`, `family`). Re-uploading replaces it |
 | `POST` | `/api/v1/orders/{id}/complete` | All required slots uploaded → `confirmed` + `assemble` job. Idempotent |
 | `POST` | `/api/v1/orders/{id}/dakshina` | Chip tapped / "बाद में" / "दक्षिणा दे दी" (honour system) |
-| `POST` | `/api/v1/events` | Funnel events (design 0.10). Give each event a random `id` so a retried batch is stored once; `at` needs a timezone offset. Events without an order are capped per IP and hour |
+| `POST` | `/api/v1/events` | Funnel events (design 0.10). Each event needs a random `id` (keep it on retry) so a retried batch is stored once; `at` needs a timezone offset. Events without an order are capped per IP and hour |
 | `GET` | `/healthz`, `/readyz` | Liveness, readiness (checks the DB) |
 
 Order calls need the `X-Order-Token` header. A wrong token gets the same `404` as a missing
@@ -121,9 +121,21 @@ Each stop's clip is uploaded as soon as the user finishes speaking, and stored a
 upload, so a re-recording never overwrites the clip a committed row points to) (Supabase Storage bucket
 `recordings` in production, `./.data/storage` locally). The `order_recordings` table has
 one row per slot (`city`, `gotra`, `parent`, `name`, `family`, `repeat_1..3`) with its
-`storage_key`, MIME type and duration. A replaced clip's key goes into the
-`storage_cleanup` table in the same transaction and is deleted right after; if that delete
-fails, the key stays there for a later sweep. A worker gets an order's clips with:
+`storage_key`, MIME type and duration.
+
+Every upload's key is written to the `storage_cleanup` table *before* its bytes are
+stored, and publishing the recording removes it in the same transaction that points the
+row at it. A replaced clip's key is added in that transaction too and deleted right after.
+So any object that might exist without a recording row is always listed there: a storage
+timeout, a failed or ambiguous commit, or a failed delete leaves its key queued. Run the
+sweep on a schedule (e.g. every 15 minutes from cron or a scheduled container):
+
+```bash
+make sweep-storage             # python -m free_pooja.cleanup
+```
+
+It deletes queued keys older than an hour that no recording references, and exits
+non-zero if a delete failed (those stay queued). A worker gets an order's clips with:
 
 ```sql
 SELECT slot, storage_key, mime FROM order_recordings WHERE order_id = $1;

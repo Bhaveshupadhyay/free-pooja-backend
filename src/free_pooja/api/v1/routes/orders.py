@@ -48,7 +48,8 @@ async def create_order(
         body.captcha_token,
         idempotency_key=idempotency_key,
     )
-    view = OrderView(order=created.order, recordings=[])
+    # A retried create can return an order that already has clips.
+    view = OrderView(order=created.order, recordings=created.recordings)
     return CreateOrderResponse(
         **OrderResponse.from_view(view).model_dump(), access_token=created.access_token
     )

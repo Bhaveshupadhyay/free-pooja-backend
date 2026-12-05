@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, exists, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,10 +50,7 @@ class SqlOrderRepository:
     async def lock_ip_quota(self, ip_hash: str) -> None:
         # Transaction-scoped advisory lock keyed on the IP hash: concurrent creates from
         # one IP count and insert one after another, so the hourly cap holds.
-        await self._session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": f"orders-per-ip:{ip_hash}"},
-        )
+        await _advisory_xact_lock(self._session, f"orders-per-ip:{ip_hash}")
 
     async def get_by_idempotency_key(self, key_hash: str) -> Order | None:
         stmt = select(OrderRow).where(OrderRow.idempotency_key_hash == key_hash).with_for_update()
@@ -114,6 +111,10 @@ class SqlRecordingRepository:
         stmt = select(OrderRecordingRow).where(OrderRecordingRow.order_id == order_id)
         rows = (await self._session.execute(stmt)).scalars().all()
         return [row_to_recording(row) for row in rows]
+
+    async def key_in_use(self, storage_key: str) -> bool:
+        stmt = select(exists().where(OrderRecordingRow.storage_key == storage_key))
+        return bool((await self._session.execute(stmt)).scalar())
 
 
 class SqlJobQueue:
@@ -176,6 +177,7 @@ class SqlEventRepository:
                 "at": e.at if e.at is not None else func.now(),
                 "client_event_id": e.client_event_id,
                 "ip_hash": e.ip_hash,
+                "received_at": e.received_at if e.received_at is not None else func.now(),
             }
             for e in events
         ]
@@ -195,6 +197,16 @@ class SqlEventRepository:
         )
         return int((await self._session.execute(stmt)).scalar_one())
 
+    async def existing_client_ids(self, ids: list[uuid.UUID]) -> set[uuid.UUID]:
+        if not ids:
+            return set()
+        stmt = select(OrderEventRow.client_event_id).where(OrderEventRow.client_event_id.in_(ids))
+        return {i for i in (await self._session.execute(stmt)).scalars() if i is not None}
+
+    async def lock_ip_quota(self, ip_hash: str) -> None:
+        # Separate key space from order creation, so the two never wait on each other.
+        await _advisory_xact_lock(self._session, f"events-per-ip:{ip_hash}")
+
 
 class SqlStorageCleanupQueue:
     def __init__(self, session: AsyncSession) -> None:
@@ -204,10 +216,30 @@ class SqlStorageCleanupQueue:
         stmt = insert(StorageCleanupRow).values(storage_key=key).on_conflict_do_nothing()
         await self._session.execute(stmt)
 
-    async def remove(self, key: str) -> None:
-        await self._session.execute(
-            delete(StorageCleanupRow).where(StorageCleanupRow.storage_key == key)
+    async def claim(self, key: str) -> bool:
+        # DELETE waits on a sweeper's row lock; if the sweeper deleted the row, 0 rows.
+        stmt = (
+            delete(StorageCleanupRow)
+            .where(StorageCleanupRow.storage_key == key)
+            .returning(StorageCleanupRow.storage_key)
         )
+        return (await self._session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def claim_stale(self, before: datetime, limit: int) -> list[str]:
+        stmt = (
+            select(StorageCleanupRow.storage_key)
+            .where(StorageCleanupRow.created_at < before)
+            .order_by(StorageCleanupRow.created_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list((await self._session.execute(stmt)).scalars())
+
+
+async def _advisory_xact_lock(session: AsyncSession, key: str) -> None:
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
+    )
 
 
 def _violated_constraint(exc: IntegrityError) -> str | None:

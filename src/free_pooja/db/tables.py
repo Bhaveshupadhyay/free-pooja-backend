@@ -172,7 +172,8 @@ class OrderEventRow(Base):
 
 
 class StorageCleanupRow(Base):
-    """Object keys to delete from storage (replaced clips); a sweeper retries failures."""
+    """Object keys that may exist without a recording row: upload attempts not yet
+    published, and replaced clips. `python -m free_pooja.cleanup` drains it."""
 
     __tablename__ = "storage_cleanup"
 

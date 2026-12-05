@@ -126,8 +126,9 @@ class EventIn(ApiModel):
     detail: dict[str, Any] = Field(default_factory=dict)
     # Must carry a timezone offset (e.g. "2026-12-05T12:00:00+05:30" or "...Z").
     at: AwareDatetime | None = None
-    # Random per event (crypto.randomUUID()); a retried batch is stored once.
-    id: uuid.UUID | None = None
+    # Random per event (crypto.randomUUID()), kept when the batch is retried, so the
+    # retry is stored once. Required: an event without one could be counted twice.
+    id: uuid.UUID
 
     @field_validator("detail")
     @classmethod

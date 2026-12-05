@@ -209,3 +209,6 @@ class OrderEvent:
     client_event_id: uuid.UUID | None = None
     # Keyed hash of the sender's IP, for the anonymous-event volume limit.
     ip_hash: str | None = None
+    # Server time the event was received (never the client's `at`); the volume limit
+    # counts by this.
+    received_at: datetime | None = None

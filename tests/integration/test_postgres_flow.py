@@ -83,7 +83,11 @@ async def test_flow_persists_order_recordings_job_and_events(
             "session_id": "sess_12345678",
             "events": [
                 {"name": "landing", "detail": {"ref": "qr"}, "id": str(event_id)},
-                {"name": "mic_allowed", "at": "2026-12-05T12:00:00+05:30"},
+                {
+                    "name": "mic_allowed",
+                    "at": "2026-12-05T12:00:00+05:30",
+                    "id": str(uuid.uuid4()),
+                },
             ],
         },
     )
@@ -212,3 +216,73 @@ async def test_short_code_collision_retries_and_idempotent_create(
     )
     assert {r.status_code for r in results} == {201}
     assert len({r.json()["id"] for r in results}) == 1
+
+
+async def test_sweep_deletes_unreferenced_keys_only(
+    client: httpx.AsyncClient, tmp_path: Path
+) -> None:
+    container = client._transport.app.state.container  # type: ignore[attr-defined]
+    orphan, published = "orders/x/raw/orphan.webm", "orders/x/raw/published.webm"
+    for key in (orphan, published):
+        await container.storage.put(key, b"x", "audio/webm")
+    async with container.uow_factory() as uow:
+        session = uow._session
+        await uow.storage_cleanup.add(orphan)
+        await uow.storage_cleanup.add(published)
+        await session.execute(
+            text("UPDATE storage_cleanup SET created_at = now() - interval '2 hours'")
+        )
+        await uow.commit()
+    # Pretend `published` is referenced by a recording.
+    res = await client.post(
+        f"{API}/orders", json={"place_form": "grame", "gender": "f", "intention": "raksha"}
+    )
+    order_id = res.json()["id"]
+    async with container.uow_factory() as uow:
+        await uow._session.execute(
+            text(
+                "INSERT INTO order_recordings (order_id, slot, storage_key, mime, size_bytes) "
+                "VALUES (:id, 'name', :key, 'audio/webm', 1)"
+            ),
+            {"id": order_id, "key": published},
+        )
+        await uow.commit()
+
+    result = await container.storage_cleanup_service().sweep()
+    assert (result.deleted, result.kept_in_use, result.failed) == (1, 1, 0)
+    assert not (tmp_path / orphan).exists()
+    assert (tmp_path / published).exists()
+    async with container.uow_factory() as uow:
+        left = (
+            await uow._session.execute(text("SELECT count(*) FROM storage_cleanup"))
+        ).scalar_one()
+    assert left == 0
+
+
+async def test_concurrent_anonymous_batches_respect_cap(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        environment=Environment.TEST,
+        database_url=DB_URL,
+        local_storage_dir=tmp_path,
+        max_anonymous_events_per_ip_per_hour=4,
+        _env_file=None,
+    )
+    app = create_app(settings, container_factory=build_container)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=(f"198.51.100.{os.getpid() % 250}", 1))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+
+            def batch() -> dict[str, object]:
+                return {
+                    "session_id": "sess_concurrent",
+                    "events": [{"name": "x", "id": str(uuid.uuid4())} for _ in range(2)],
+                }
+
+            batches = [batch() for _ in range(5)]
+            results = await asyncio.gather(*(c.post(f"{API}/events", json=b) for b in batches))
+            accepted = [b for b, r in zip(batches, results, strict=True) if r.status_code == 202]
+            assert sorted(r.status_code for r in results) == [202, 202, 429, 429, 429]
+            # Replaying an accepted batch at the cap still succeeds.
+            assert (await c.post(f"{API}/events", json=accepted[0])).status_code == 202

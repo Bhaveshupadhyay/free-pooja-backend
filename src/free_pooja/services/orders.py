@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from free_pooja.core.security import generate_access_token, generate_short_code, hash_token
@@ -22,6 +22,7 @@ from free_pooja.domain.ports import (
     Clock,
     Hasher,
     OrderRepository,
+    UnitOfWork,
     UnitOfWorkFactory,
 )
 from free_pooja.services.access import load_authorized_order
@@ -47,6 +48,8 @@ class OrderPolicy:
 class CreatedOrder:
     order: Order
     access_token: str  # returned once; only its hash is stored
+    # Non-empty only when a retry returned an order that already has clips.
+    recordings: list[Recording] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +97,8 @@ class OrderService:
         """
         key_hash = hash_token(idempotency_key) if idempotency_key else None
         if key_hash is not None:
-            existing = await self._reissue_for_retry(key_hash)
+            async with self._uow_factory() as uow:
+                existing = await self._reissue_for_retry(uow, key_hash)
             if existing is not None:
                 return existing
 
@@ -110,6 +114,12 @@ class OrderService:
                 if ip_hash is not None:
                     # Serialise count-and-insert per IP so concurrent creates can't overshoot.
                     await uow.orders.lock_ip_quota(ip_hash)
+                    if key_hash is not None:
+                        # A concurrent request with this key may have committed while we
+                        # waited for the lock (and used the last slot): return its order.
+                        existing = await self._reissue_for_retry(uow, key_hash)
+                        if existing is not None:
+                            return existing
                     recent = await uow.orders.count_created_by_ip_since(
                         ip_hash, now - timedelta(hours=1)
                     )
@@ -151,7 +161,8 @@ class OrderService:
         except DuplicateIdempotencyKeyError:
             # A concurrent request with the same key committed first: return that order.
             assert key_hash is not None
-            existing = await self._reissue_for_retry(key_hash)
+            async with self._uow_factory() as uow:
+                existing = await self._reissue_for_retry(uow, key_hash)
             if existing is None:
                 raise
             return existing
@@ -159,17 +170,19 @@ class OrderService:
         logger.info("order created", extra={"order_id": str(order.id)})
         return CreatedOrder(order=order, access_token=token)
 
-    async def _reissue_for_retry(self, key_hash: str) -> CreatedOrder | None:
-        async with self._uow_factory() as uow:
-            order = await uow.orders.get_by_idempotency_key(key_hash)
-            if order is None:
-                return None
-            token = generate_access_token()
-            order.access_token_hash = hash_token(token)
-            await uow.orders.save(order)
-            await uow.commit()
+    @staticmethod
+    async def _reissue_for_retry(uow: UnitOfWork, key_hash: str) -> CreatedOrder | None:
+        """Within `uow`: rotate the token of the order created with this key and commit."""
+        order = await uow.orders.get_by_idempotency_key(key_hash)
+        if order is None:
+            return None
+        token = generate_access_token()
+        order.access_token_hash = hash_token(token)
+        await uow.orders.save(order)
+        recordings = await uow.recordings.list_for_order(order.id)
+        await uow.commit()
         logger.info("order create retried", extra={"order_id": str(order.id)})
-        return CreatedOrder(order=order, access_token=token)
+        return CreatedOrder(order=order, access_token=token, recordings=recordings)
 
     async def get_order(self, order_id: uuid.UUID, token: str) -> OrderView:
         async with self._uow_factory() as uow:

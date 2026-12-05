@@ -1,4 +1,4 @@
-.PHONY: install dev test test-integration lint format typecheck migrate migration check
+.PHONY: install dev test test-integration lint format typecheck migrate migration check sweep-storage
 
 install:            ## Install dependencies
 	uv sync
@@ -28,5 +28,8 @@ migrate:            ## Apply migrations to DATABASE_URL
 
 migration:          ## New migration from model changes: make migration m="add phone column"
 	uv run alembic revision --autogenerate -m "$(m)"
+
+sweep-storage:      ## Delete replaced / unpublished clips queued in storage_cleanup (run on a schedule)
+	uv run python -m free_pooja.cleanup
 
 check: lint typecheck test

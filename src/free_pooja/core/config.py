@@ -121,6 +121,34 @@ class Settings(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
+    @field_validator("cors_origins")
+    @classmethod
+    def _origins_only(cls, value: list[str]) -> list[str]:
+        """Browsers send `Origin: scheme://host[:port]` and CORS matches it exactly, so
+        an entry with a path, query or fragment would never match. A bare trailing "/"
+        is dropped; anything else is a startup error."""
+        origins: list[str] = []
+        for entry in value:
+            if entry == "*":
+                origins.append(entry)
+                continue
+            parts = urlsplit(entry)
+            if (
+                parts.scheme not in {"http", "https"}
+                or not parts.hostname
+                or parts.path not in {"", "/"}
+                or parts.query
+                or parts.fragment
+                or parts.username
+                or parts.password
+            ):
+                raise ValueError(
+                    f"{entry!r} is not an origin; use scheme://host[:port], e.g. "
+                    "https://pooja.example"
+                )
+            origins.append(f"{parts.scheme}://{parts.netloc}".lower())
+        return origins
+
     @field_validator("dakshina_amounts", mode="before")
     @classmethod
     def _split_ints(cls, value: object) -> object:
