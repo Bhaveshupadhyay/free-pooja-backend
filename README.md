@@ -119,6 +119,24 @@ separate paid product.
 
 ## Deploying
 
+Production runs on the Hostinger VPS (CloudPanel) at `https://api.freepooja.me`: CloudPanel's
+nginx handles SSL and proxies to the container on `127.0.0.1:8100` (`compose.yaml`, in
+`/opt/free-pooja-backend` on the server with its `.env`).
+
+**To deploy**, push to `main` with `[deploy]` in the last commit message:
+
+```bash
+git commit --allow-empty -m "Deploy [deploy]" && git push
+```
+
+or run the workflow by hand (`gh workflow run ci-cd.yml --ref main`). `.github/workflows/ci-cd.yml`
+runs the checks, pushes the image to GHCR tagged with the commit, then over SSH (as `deploy`)
+pulls it, runs `alembic upgrade head`, restarts and checks `/readyz` through the public URL.
+Other pushes and pull requests only run the checks and build the image. The `production`
+environment on GitHub holds `VPS_HOST`, `VPS_USER`, `VPS_PORT`, `VPS_SSH_KEY`,
+`VPS_KNOWN_HOSTS` (secrets) and `API_URL` (variable). To roll back, on the server:
+`API_IMAGE=ghcr.io/bhaveshupadhyay/free-pooja-backend:<sha> docker compose up -d`.
+
 * `ENVIRONMENT=production` refuses to start unless `HASH_SALT` is a random secret (32+
   characters), `CORS_ORIGINS` lists the website's public origin, `STORAGE_BACKEND` is
   `r2` or `supabase` (a container's own disk is lost when it is replaced), and

@@ -11,6 +11,8 @@ COPY migrations ./migrations
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev
 
 FROM python:3.14-slim
+# Links the GHCR package to the repo; the deploy also prunes old images by this label.
+LABEL org.opencontainers.image.source=https://github.com/Bhaveshupadhyay/free-pooja-backend
 RUN useradd --create-home --uid 10001 app
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
